@@ -241,7 +241,7 @@ class Shelf:
             step = 1 if value == 1 else -1
             if self.page == "keyboard":
                 row_keys = self.keyboard[self.key_row]
-                self.key_col = max(0, min(len(row_keys) - 1, self.key_col + step))
+                self.key_col = (self.key_col + step) % len(row_keys)
             elif self.page == "platforms":
                 self.pk_index = max(0, min(len(PLATFORMS) - 1, self.pk_index + step))
         elif name == "B":
