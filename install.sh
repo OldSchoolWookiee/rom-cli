@@ -30,6 +30,7 @@ EOF
 }
 
 write_wrapper rom "$SRC/rom"
+write_wrapper rom-gui "$SRC/rom-gui"
 
 if [ -f "$SRC/rom-remote" ]; then
   install -m 755 "$SRC/rom-remote" "$DEST/rom-remote"

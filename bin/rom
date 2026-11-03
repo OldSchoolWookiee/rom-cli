@@ -31,7 +31,23 @@ UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-OUT_DIR = os.path.expanduser(os.environ.get("ROM_DIR") or "~/Downloads/roms")
+def detect_rom_root():
+    """Find the mounted Stock OS ROM tree, preserving its actual path casing."""
+    candidates = ("/mnt/mmc/Roms", "/mnt/mmc/ROMS", "/mnt/sdcard/Roms",
+                  "/mnt/sdcard/ROMS", "/storage/roms", "/roms")
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            return candidate
+    # A launcher installed as Roms/APPS/<app> can pass ROM_DIR itself; this
+    # fallback is useful for development from that same directory layout.
+    here = os.path.dirname(os.path.abspath(__file__))
+    if os.path.basename(here).lower() == "apps" and os.path.basename(os.path.dirname(here)).lower() in ("roms",):
+        return os.path.dirname(here)
+    return os.path.expanduser("~/ROMS")
+
+
+_default_roms = detect_rom_root()
+OUT_DIR = os.path.expanduser(os.environ.get("ROM_DIR") or _default_roms)
 CACHE_DIR = os.path.expanduser(os.environ.get("XDG_CACHE_HOME") or "~/.cache") + "/rom-cli"
 INDEX_FILE = os.path.join(CACHE_DIR, "dlarchive.json")
 INDEX_TTL = 12 * 3600
@@ -73,6 +89,14 @@ PLATFORM_LABELS = {
     "genesis": "Genesis", "mastersystem": "Master System", "dreamcast": "Dreamcast",
     "saturn": "Saturn", "arcade": "Arcade",
 }
+
+# Stock OS scans these conventional directory names. Prefer a matching folder
+# already present on the card (case-insensitive), otherwise use these names.
+ROM_FOLDERS = {"gb": "GB", "gba": "GBA", "gbc": "GBC", "nes": "FC",
+               "snes": "SFC", "n64": "N64", "ps1": "PS", "genesis": "MD",
+               "mastersystem": "SMS", "arcade": "MAME", "nds": "NDS",
+               "3ds": "NDS", "gc": "GC", "wii": "Wii", "psp": "PSP",
+               "ps2": "PS2"}
 
 LABELS = {
     "nintendo": "NES", "super-nintendo": "SNES", "nintendo-64": "N64", "gameboy": "GB",
@@ -1057,7 +1081,16 @@ def download(result, outdir, on_progress=None):
         on_progress(0, 0, f"getting link: {result.title[:45]}…")
     url, name = src.resolve(result)
     ext = ext_for(result, name, url)
-    folder = os.path.join(outdir, re.sub(r'[\\/:*?"<>|]', "", result.platform or "outros"))
+    folder_key = result.meta.get("pk") or next(
+        (key for key, label in PLATFORM_LABELS.items() if label == result.platform),
+        re.sub(r'[^a-z0-9]+', '', (result.platform or "other").lower()))
+    desired = ROM_FOLDERS.get(folder_key, folder_key.upper())
+    try:
+        existing = {name.lower(): name for name in os.listdir(outdir) if os.path.isdir(os.path.join(outdir, name))}
+        desired = existing.get(desired.lower(), desired)
+    except OSError:
+        pass
+    folder = os.path.join(outdir, re.sub(r'[\\/:*?"<>|]', "", desired))
     os.makedirs(folder, exist_ok=True)
     path = unique_path(os.path.join(folder, safe_name(name or result.title, "rom", ext)))
     start = time.time()

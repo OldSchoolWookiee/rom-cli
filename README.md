@@ -1,17 +1,49 @@
 # rom
 
-Python CLI to find and download ROMs, ISOs and Switch games from the terminal.
-It has an interactive UI (Textual) like `epub-search`, name search, downloads with
-a progress bar, and a folder organised by platform.
+Python app to find and download games, with a terminal interface and an SDL
+controller GUI for the Anbernic RG34XX.
 
 > English-language version of the original Portuguese project by
 > [sostenesapollo](https://github.com/sostenesapollo/rom-cli). Thanks to the
 > original author for the base work — this fork translates the interface and
 > docs to English and tracks the upstream fixes.
 
+## RG34XX app
+
+The native app targets Anbernic Stock OS on the RG34XX. It uses the console's
+Python, SDL2, and Pillow runtime, reads the built-in controls, and saves games
+into the mounted `Roms` tree. The package includes the SDL2 Python binding used
+by Stock OS apps.
+
+To install directly to a mounted card, pass its existing `Roms` directory:
+
+```bash
+./package-device.sh "/path/to/card/Roms"
+```
+
+The script writes `APPS/ROM Shelf.sh`, `APPS/rom-shelf/`, and
+`APPS/Imgs/ROM Shelf.png` under that directory. To build a package in the repo
+instead, use `./package-device.sh device/ROMS`, then copy `device/ROMS/APPS`
+into the card's `Roms` directory.
+
+Controls: use the D-pad to move, **A** to browse/select, **Y** to search, and
+**B** to go back. In the QWERTY search screen, **R** starts the search, **L** or
+the on-screen **DEL** removes the last character, and **BACK** returns to the
+platform list. In results, pressing down on the last item wraps to the first.
+
+The app saves to existing Stock OS folders when present, matching names without
+case sensitivity. For example: GB → `GB`, GBA → `GBA`, NES → `FC`, SNES → `SFC`,
+PS1 → `PS`, Genesis → `MD`, and Master System → `SMS`.
+
+Startup output is saved to `Roms/APPS/rom-shelf/log.txt` for troubleshooting.
+The separate `rom-gui` utility serves a browser interface and accepts artwork
+only from direct URLs to an already 282×216, 32-bit RGBA PNG; artwork import is
+not part of the native Stock OS screen yet.
+
 ## Requirements
 
-- Python 3.8+
+- Python 3.8+ for the CLI; the RG34XX package uses the Python runtime provided
+  by Stock OS
 - macOS or Linux
 - `textual` (`install.sh` installs it into its own venv)
 
@@ -67,7 +99,8 @@ Platforms: `switch`, `switchports`, `ps5`, `ps4`, `ps3`, `psv`, `ps2`, `ps1`,
 `psp`, `nds`, `gba`, `snes`, `pc`, `nes`, `gb`, `gbc`, `n64`, `3ds`, `gc`, `wii`,
 `genesis`, `mastersystem`, `dreamcast`, `saturn`, `arcade`.
 
-Files go to `~/Downloads/roms/<platform>/`.
+The CLI uses `ROM_DIR` when set, otherwise `~/ROMS` (or the detected device ROM
+tree). Files are saved under the platform's conventional folder name.
 
 ## How it works
 

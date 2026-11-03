@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""A small local browser UI for browsing and downloading games to an RG34XX."""
+import argparse
+import importlib.util
+from importlib.machinery import SourceFileLoader
+import json
+import os
+import struct
+import threading
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+loader = SourceFileLoader("rom_backend", os.path.join(ROOT, "rom"))
+spec = importlib.util.spec_from_loader("rom_backend", loader)
+rom = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rom)
+
+# These systems fit the RG34XX's retro handheld use. The full CLI retains its
+# broader source list for desktop use.
+PLATFORMS = ("nes", "snes", "gba", "gb", "gbc", "n64", "ps1", "genesis", "mastersystem", "arcade")
+CATALOG = []
+STATE = {"message": "Ready", "done": True}
+LOCK = threading.Lock()
+
+PAGE = r'''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><title>ROM Shelf</title><style>
+:root{color-scheme:dark;font:18px system-ui;background:#111827;color:#f3f4f6}*{box-sizing:border-box}
+body{margin:0 auto;padding:18px;max-width:900px}h1{margin:0 0 12px;color:#93c5fd}form,.toolbar{display:flex;gap:8px;margin:12px 0}
+input,select,button{font:inherit;border:1px solid #4b5563;border-radius:8px;padding:10px;background:#1f2937;color:inherit}
+input[type=search]{flex:1;min-width:120px}button{background:#2563eb;border:0;font-weight:650}button:active{background:#1d4ed8}
+#status{padding:10px;background:#1f2937;border-radius:8px;min-height:44px}.item{padding:12px;margin:8px 0;background:#1f2937;border-radius:10px;display:flex;gap:10px;align-items:center}
+.item>div{flex:1;min-width:0}.title{font-weight:650;overflow-wrap:anywhere}.meta{color:#9ca3af;font-size:14px;margin-top:4px}.item button{white-space:nowrap}
+details{margin-top:24px;color:#d1d5db}details input{width:100%;margin:4px 0}.small{font-size:14px;color:#9ca3af}
+@media(max-width:520px){body{padding:12px}.item{align-items:flex-start}.item button{padding:9px;font-size:16px}form{flex-wrap:wrap}select{width:100%}}
+</style></head><body><h1>ROM Shelf</h1><div class="toolbar"><select id="platform"></select><button onclick="browse()">Browse</button></div>
+<form onsubmit="search(event)"><input id="query" type="search" placeholder="Search games" autocomplete="off"><button>Search</button></form>
+<div id="status">Ready</div><main id="results"></main><details><summary>Artwork (optional)</summary><p class="small">Paste a direct 282×216, 32-bit RGBA PNG URL. It will be saved beside the game.</p>
+<input id="arttitle" placeholder="Game title"><input id="arturl" type="url" placeholder="https://…/cover.jpg"><button onclick="saveArt()">Save artwork</button></details>
+<script>
+const $=id=>document.getElementById(id), esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(path,data){let r=await fetch(path,{method:data?'POST':'GET',headers:data?{'Content-Type':'application/json'}:{},body:data?JSON.stringify(data):undefined});let j=await r.json();if(!r.ok)throw Error(j.error||'Request failed');return j}
+async function init(){let j=await api('/api/platforms');$('platform').innerHTML=j.items.map(x=>`<option value="${esc(x[0])}">${esc(x[1])}</option>`).join('');status();setInterval(status,1200)}
+async function status(){try{let s=await api('/api/status');$('status').textContent=s.message}catch{}}
+async function browse(){await load('/api/browse?platform='+encodeURIComponent($('platform').value))};async function search(e){e.preventDefault();let q=$('query').value.trim();if(q)await load('/api/search',{query:q,platform:$('platform').value})}
+async function load(path,data){$('results').innerHTML='';$('status').textContent='Loading catalog…';try{let j=await api(path,data||{platform:$('platform').value});$('results').innerHTML=j.items.map(x=>`<article class="item"><div><div class="title">${esc(x.title)}</div><div class="meta">${esc(x.platform)} · ${esc(x.size||'?')} · ${esc(x.kind||'Game')}</div></div><button onclick="download(${x.id})">Download</button></article>`).join('')||'<p>No games found.</p>';$('status').textContent=`${j.items.length} games · saved under ${j.destination}`}catch(e){$('status').textContent=e.message}}
+async function download(id){try{let j=await api('/api/download',{id});$('status').textContent=j.message}catch(e){$('status').textContent=e.message}}
+async function saveArt(){try{let j=await api('/api/artwork',{title:$('arttitle').value,url:$('arturl').value,platform:$('platform').value});$('status').textContent=j.message}catch(e){$('status').textContent=e.message}}
+init();</script></body></html>'''
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def send_json(self, data, status=200):
+        raw = json.dumps(data).encode()
+        self.send_response(status); self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+
+    def body(self):
+        size = min(int(self.headers.get("Content-Length", 0)), 10000)
+        return json.loads(self.rfile.read(size) or b"{}")
+
+    def do_GET(self):
+        global CATALOG
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/":
+            raw = PAGE.encode(); self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+        elif path == "/api/platforms":
+            self.send_json({"items": [(k, rom.PLATFORM_LABELS[k]) for k in PLATFORMS]})
+        elif path == "/api/status":
+            with LOCK: self.send_json(dict(STATE))
+        elif path == "/api/browse":
+            pk = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("platform", [PLATFORMS[0]])[0]
+            if pk not in PLATFORMS: return self.send_json({"error": "Unsupported platform"}, 400)
+            try:
+                CATALOG = rom.browse_items(pk)
+                self.send_json({"items": [self.item(i, r) for i, r in enumerate(CATALOG[:300])], "destination": self.server.outdir})
+            except Exception as e: self.send_json({"error": str(e)}, 502)
+        else: self.send_json({"error": "Not found"}, 404)
+
+    def item(self, i, r):
+        return {"id": i, "title": r.title, "platform": r.platform, "size": r.size, "kind": r.kind}
+
+    def do_POST(self):
+        global CATALOG
+        path = urllib.parse.urlparse(self.path).path
+        try: data = self.body()
+        except Exception: return self.send_json({"error": "Invalid request"}, 400)
+        if path == "/api/search":
+            q, pk = (data.get("query") or "").strip(), data.get("platform")
+            if not q: return self.send_json({"error": "Enter a game name"}, 400)
+            if pk not in PLATFORMS: return self.send_json({"error": "Unsupported platform"}, 400)
+            try:
+                CATALOG = rom.rank(rom.search(q, pk), q)
+                self.send_json({"items": [self.item(i, r) for i, r in enumerate(CATALOG[:120])], "destination": self.server.outdir})
+            except Exception as e: self.send_json({"error": str(e)}, 502)
+        elif path == "/api/download":
+            try: i = int(data.get("id", -1)); result = CATALOG[i]
+            except Exception: return self.send_json({"error": "Search or browse before downloading"}, 400)
+            def work():
+                with LOCK: STATE.update(message=f"Downloading {result.title}…", done=False)
+                try:
+                    target = rom.download(result, self.server.outdir, lambda _a,_b,msg: STATE.update(message=msg))
+                    message = "Saved: " + target
+                except Exception as e: message = "Download failed: " + str(e)
+                with LOCK: STATE.update(message=message, done=True)
+            threading.Thread(target=work, daemon=True).start()
+            self.send_json({"message": "Download started"})
+        elif path == "/api/artwork":
+            title, url, pk = (data.get("title") or "").strip(), (data.get("url") or "").strip(), data.get("platform")
+            if not title or not url or pk not in PLATFORMS: return self.send_json({"error": "Enter a title and image URL"}, 400)
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": rom.UA})
+                with urllib.request.urlopen(req, timeout=30) as response: raw = response.read(15 * 1024 * 1024 + 1)
+                if len(raw) > 15 * 1024 * 1024: raise ValueError("Image is larger than 15 MB")
+                if len(raw) < 33 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+                    raise ValueError("Image must already be a PNG")
+                width, height, depth, color = struct.unpack(">IIBB", raw[16:26])
+                if (width, height, depth, color) != (282, 216, 8, 6):
+                    raise ValueError("PNG must be exactly 282×216 pixels, 32-bit RGBA")
+                desired = rom.ROM_FOLDERS.get(pk, pk.upper())
+                try:
+                    existing = {name.lower(): name for name in os.listdir(self.server.outdir)
+                                if os.path.isdir(os.path.join(self.server.outdir, name))}
+                    desired = existing.get(desired.lower(), desired)
+                except OSError:
+                    pass
+                folder = os.path.join(self.server.outdir, desired)
+                os.makedirs(folder, exist_ok=True)
+                name = rom.safe_name(title, "artwork", ".png")
+                stem = os.path.splitext(name)[0]
+                with open(os.path.join(folder, stem + ".png"), "wb") as image_file:
+                    image_file.write(raw)
+                self.send_json({"message": f"Artwork saved to {folder}/{stem}.png"})
+            except Exception as e: self.send_json({"error": "Could not save artwork: " + str(e)}, 400)
+        else: self.send_json({"error": "Not found"}, 404)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="RG34XX ROM Shelf GUI")
+    parser.add_argument("--roms", default=rom.OUT_DIR, help="ROMS directory (default: detected device path or ~/ROMS)")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address; use 0.0.0.0 for LAN access")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    outdir = os.path.abspath(os.path.expanduser(args.roms)); os.makedirs(outdir, exist_ok=True)
+    server = ThreadingHTTPServer((args.host, args.port), Handler); server.outdir = outdir
+    url = f"http://{args.host}:{args.port}/"
+    print(f"ROM Shelf: {url}\nROM folder: {outdir}\nPress Ctrl+C to stop")
+    if not args.no_browser: threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try: server.serve_forever()
+    except KeyboardInterrupt: pass
+    finally: server.server_close()
+
+
+if __name__ == "__main__": main()
