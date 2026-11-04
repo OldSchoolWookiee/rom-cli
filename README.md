@@ -36,6 +36,14 @@ case sensitivity. For example: GB → `GB`, GBA → `GBA`, NES → `FC`, SNES �
 PS1 → `PS`, Genesis → `MD`, and Master System → `SMS`.
 
 Startup output is saved to `Roms/APPS/rom-shelf/log.txt` for troubleshooting.
+Downloaded ZIP and 7z archives are unpacked and filtered to the selected
+system's supported game formats. Unrelated files are discarded and the
+downloaded archive is removed after successful extraction. PlayStation CUE/BIN
+images keep their cue sheet and all referenced tracks together; launch the CUE
+file. Unsupported game formats produce an on-screen error and leave the
+archive in place. 7z extraction needs `7zz`, `7z`, `7za`, `7zr`, or `bsdtar` on
+the device; ZIP extraction uses Python's standard library. Arcade/MAME ZIPs stay
+compressed because the emulator loads those ZIPs directly.
 The separate `rom-gui` utility serves a browser interface and accepts artwork
 only from direct URLs to an already 282×216, 32-bit RGBA PNG; artwork import is
 not part of the native Stock OS screen yet.

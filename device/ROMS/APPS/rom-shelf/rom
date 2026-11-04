@@ -16,8 +16,14 @@ import argparse
 import html as htmllib
 import json
 import os
+import posixpath
 import re
+import shlex
+import shutil
+import stat
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -110,8 +116,28 @@ LABELS = {
 
 ROM_EXTS = ("zip", "7z", "rar", "nsp", "xci", "nsz", "iso", "cia", "pkg", "rom",
             "bin", "sfc", "smc", "nes", "gba", "gbc", "gb", "nds", "n64", "z64",
-            "md", "smd", "gcm", "wbfs", "rvz", "cso", "pbp")
+            "md", "smd", "gcm", "wbfs", "rvz", "cso", "pbp", "chd", "cue", "m3u",
+            "img", "ccd", "sub", "mdf", "toc", "cdi", "gdi", "sms", "gen", "fds",
+            "unf", "unif", "3ds", "ecm")
 EXT_RE = re.compile(r"\.(" + "|".join(ROM_EXTS) + r")$", re.I)
+
+GAME_EXTENSIONS = {
+    "gb": {"gb", "rom"}, "gba": {"gba"}, "gbc": {"gbc"},
+    "nes": {"nes", "fds", "unf", "unif"}, "snes": {"sfc", "smc"},
+    "n64": {"n64", "z64", "v64"},
+    # CUE is the launch sheet; keep every track it references beside it.
+    "ps1": {"chd", "pbp", "iso", "cue", "m3u"},
+    "ps2": {"chd", "iso", "cso"}, "psp": {"pbp", "iso", "cso"},
+    "nds": {"nds"}, "3ds": {"3ds", "cia"}, "gc": {"iso", "gcm"},
+    "wii": {"iso", "wbfs", "rvz"},
+    "genesis": {"md", "smd", "gen", "bin"}, "mastersystem": {"sms"},
+    "dreamcast": {"chd", "cdi", "gdi"}, "saturn": {"chd", "cue", "m3u"},
+    # MAME expects per-game ZIPs as the ROM image, so those stay compressed.
+    "arcade": {"zip"}, "switch": {"nsp", "xci", "nsz"},
+    "switchports": {"nsp", "xci", "nsz"}, "ps3": {"pkg", "iso"},
+    "psv": {"pkg"}, "ps4": {"pkg"}, "ps5": {"pkg"},
+}
+
 
 STOP = {"the", "of", "a", "an", "and", "de", "do", "da", "o", "os", "as", "in",
         "to", "for", "e", "y", "the"}
@@ -1068,6 +1094,288 @@ def fix_magic_ext(path):
     return path
 
 
+MAX_ARCHIVE_UNPACKED = 8 * 1024 * 1024 * 1024
+ARCHIVE_EXTENSIONS = {"zip", "7z"}
+ARCHIVE_FILES = {"zip", "7z", "rar"}
+
+
+def _safe_archive_path(name):
+    name = (name or "").replace("\\", "/")
+    if not name or name.startswith("/") or re.match(r"^[a-zA-Z]:", name):
+        return ""
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        return ""
+    return "/".join(parts)
+
+
+def _unpack_zip(path, destination):
+    total = 0
+    with zipfile.ZipFile(path) as archive:
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            rel = _safe_archive_path(info.filename)
+            mode = info.external_attr >> 16
+            if not rel or stat.S_ISLNK(mode):
+                continue
+            total += info.file_size
+            if total > MAX_ARCHIVE_UNPACKED:
+                raise RuntimeError("Archive expands beyond the 8 GiB safety limit")
+            target = os.path.join(destination, *rel.split("/"))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with archive.open(info) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+
+
+def _unpack_7z(path, destination):
+    tools = [(name, shutil.which(name)) for name in ("7zz", "7z", "7za", "7zr", "bsdtar")]
+    tools = [(name, tool) for name, tool in tools if tool]
+    if not tools:
+        raise RuntimeError("No 7z extractor is available (need 7zz, 7z, 7za, 7zr, or bsdtar)")
+    errors = []
+    for i, (name, tool) in enumerate(tools):
+        if name == "bsdtar":
+            cmd = [tool, "-xf", path, "-C", destination, "--no-same-owner"]
+        else:
+            cmd = [tool, "x", "-y", "-bd", "-o" + destination, path]
+        try:
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=1800, check=False)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("7z extraction timed out after 30 minutes")
+        if result.returncode == 0:
+            return
+        detail = (result.stderr or result.stdout).decode("utf-8", "replace").strip()
+        errors.append(name + (": " + detail[-160:] if detail else " could not unpack this archive"))
+        if i + 1 < len(tools):
+            for child in os.listdir(destination):
+                full = os.path.join(destination, child)
+                if os.path.islink(full) or os.path.isfile(full):
+                    os.remove(full)
+                else:
+                    shutil.rmtree(full, ignore_errors=True)
+    raise RuntimeError("7z extraction failed: " + "; ".join(errors[-2:]))
+
+
+def _archive_files(root):
+    found = {}
+    for current, dirs, names in os.walk(root, followlinks=False):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(current, d))]
+        for name in names:
+            full = os.path.join(current, name)
+            if name.startswith("._") or name == ".DS_Store" or os.path.islink(full) or not os.path.isfile(full):
+                continue
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if "__MACOSX" in rel.split("/"):
+                continue
+            found[rel.casefold()] = rel
+    return found
+
+
+def _cue_references(root, cue_rel, files):
+    path = os.path.join(root, *cue_rel.split("/"))
+    try:
+        data = open(path, "rb").read().decode("utf-8-sig", "replace")
+    except OSError:
+        return None
+    refs = []
+    for line in data.splitlines():
+        m = re.match(r"\s*FILE\s+(?:\"([^\"]+)\"|(\S+))", line, re.I)
+        if not m:
+            continue
+        rel = _safe_archive_path(posixpath.join(posixpath.dirname(cue_rel), m.group(1) or m.group(2)))
+        actual = files.get(rel.casefold()) if rel else None
+        if not actual:
+            return None
+        refs.append(actual)
+    return refs or None
+
+
+def _gdi_references(root, gdi_rel, files):
+    try:
+        data = open(os.path.join(root, *gdi_rel.split("/")), "rb").read().decode("utf-8-sig", "replace")
+    except OSError:
+        return None
+    refs = []
+    for line in data.splitlines()[1:]:
+        try:
+            columns = shlex.split(line)
+        except ValueError:
+            return None
+        if len(columns) < 5:
+            continue
+        rel = _safe_archive_path(posixpath.join(posixpath.dirname(gdi_rel), columns[4]))
+        actual = files.get(rel.casefold()) if rel else None
+        if not actual:
+            return None
+        refs.append(actual)
+    return refs or None
+
+
+def _playlist_references(root, playlist_rel, files, allowed):
+    try:
+        data = open(os.path.join(root, *playlist_rel.split("/")), "rb").read().decode("utf-8-sig", "replace")
+    except OSError:
+        return None
+    refs, selected = [], {playlist_rel}
+    for line in data.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        rel = _safe_archive_path(posixpath.join(posixpath.dirname(playlist_rel), line))
+        actual = files.get(rel.casefold()) if rel else None
+        if not actual:
+            return None
+        ext = os.path.splitext(actual)[1].lower().lstrip(".")
+        if ext == "cue":
+            tracks = _cue_references(root, actual, files)
+            if not tracks:
+                return None
+            selected.add(actual)
+            selected.update(tracks)
+        elif ext == "gdi":
+            tracks = _gdi_references(root, actual, files)
+            if not tracks:
+                return None
+            selected.add(actual)
+            selected.update(tracks)
+        elif ext in allowed:
+            selected.add(actual)
+        else:
+            return None
+        refs.append(actual)
+    return selected if refs else None
+
+
+def _compatible_archive_files(root, folder_key):
+    files = _archive_files(root)
+    allowed = GAME_EXTENSIONS.get(folder_key)
+    if not allowed:
+        raise RuntimeError(f"Archive extraction is not configured for {PLATFORM_LABELS.get(folder_key, folder_key)}")
+    selected, primaries, bad_cues = set(), [], []
+    for rel in files.values():
+        ext = os.path.splitext(rel)[1].lower().lstrip(".")
+        if ext == "cue" and ext in allowed:
+            tracks = _cue_references(root, rel, files)
+            if tracks:
+                selected.add(rel)
+                selected.update(tracks)
+                primaries.append(rel)
+            else:
+                bad_cues.append(rel)
+        elif ext == "gdi" and ext in allowed:
+            tracks = _gdi_references(root, rel, files)
+            if tracks:
+                selected.add(rel)
+                selected.update(tracks)
+                primaries.append(rel)
+        elif ext == "m3u" and ext in allowed:
+            group = _playlist_references(root, rel, files, allowed)
+            if group:
+                selected.update(group)
+                primaries.append(rel)
+        elif ext in allowed and ext not in ("cue", "m3u"):
+            selected.add(rel)
+            primaries.append(rel)
+
+    unsupported = set()
+    known_game_exts = set(ROM_EXTS) - ARCHIVE_FILES
+    for rel in files.values():
+        ext = os.path.splitext(rel)[1].lower().lstrip(".")
+        if rel not in selected and ext in known_game_exts and ext not in allowed:
+            unsupported.add(ext)
+    if unsupported:
+        names = ", ".join("." + x for x in sorted(unsupported)[:5])
+        raise RuntimeError(f"Unsupported {PLATFORM_LABELS.get(folder_key, folder_key)} files {names}; no converter. Archive kept.")
+    if not selected:
+        if bad_cues:
+            raise RuntimeError("CUE sheet is missing its referenced tracks; archive kept.")
+        raise RuntimeError(f"Archive contains no compatible {PLATFORM_LABELS.get(folder_key, folder_key)} game file; archive kept.")
+    return selected, primaries
+
+
+def _unique_directory(parent, name):
+    base = re.sub(r'[\\/:*?"<>|]', " ", name or "game")
+    base = re.sub(r"\s+", " ", base).strip(" .")[:140] or "game"
+    path, i = os.path.join(parent, base), 2
+    while os.path.exists(path):
+        path = os.path.join(parent, f"{base} ({i})")
+        i += 1
+    return path
+
+
+def _prune_archive_tree(root, keep):
+    for current, dirs, names in os.walk(root, topdown=False, followlinks=False):
+        for name in names:
+            full = os.path.join(current, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if rel not in keep or os.path.islink(full):
+                os.remove(full)
+        for name in dirs:
+            full = os.path.join(current, name)
+            if os.path.islink(full):
+                os.remove(full)
+            elif not os.listdir(full):
+                os.rmdir(full)
+
+
+def extract_archive(path, folder_key, on_progress=None):
+    """Extract ZIP/7z downloads, retaining only game files for this platform."""
+    archive_ext = os.path.splitext(path)[1].lower().lstrip(".")
+    if archive_ext not in ARCHIVE_EXTENSIONS:
+        if archive_ext == "rar":
+            raise RuntimeError("RAR extraction is not supported; archive kept.")
+        return path
+    # MAME/FinalBurn catalogs commonly use a ZIP itself as the playable ROM set.
+    if folder_key == "arcade" and archive_ext == "zip":
+        return path
+    parent = os.path.dirname(path)
+    unpacked = tempfile.mkdtemp(prefix=".rom-unpack-", dir=parent)
+    try:
+        if on_progress:
+            on_progress(0, 0, f"extracting {archive_ext.upper()} archive…")
+        if archive_ext == "zip":
+            _unpack_zip(path, unpacked)
+        else:
+            _unpack_7z(path, unpacked)
+        keep, primaries = _compatible_archive_files(unpacked, folder_key)
+        rels = sorted(keep)
+        parts = [p.split("/") for p in rels]
+        if len(keep) == 1:
+            original = next(iter(keep))
+            output = os.path.join(parent, os.path.basename(original))
+            output = unique_path(output)
+            source = os.path.join(unpacked, *original.split("/"))
+            os.replace(source, output)
+            primary = output
+        else:
+            _prune_archive_tree(unpacked, keep)
+            final = _unique_directory(parent, os.path.splitext(os.path.basename(path))[0])
+            # Strip one archive wrapper directory when all retained files share it.
+            if all(len(p) > 1 and p[0].casefold() == parts[0][0].casefold() for p in parts):
+                prefix = parts[0][0]
+                source_dir = os.path.join(unpacked, prefix)
+                os.rename(source_dir, final)
+                shutil.rmtree(unpacked, ignore_errors=True)
+                unpacked = ""
+                primary_rel = next((p for p in primaries if p in keep), sorted(keep)[0])
+                primary_rel = "/".join(primary_rel.split("/")[1:])
+            else:
+                os.rename(unpacked, final)
+                unpacked = ""
+                primary_rel = next((p for p in primaries if p in keep), sorted(keep)[0])
+            primary = os.path.join(final, *primary_rel.split("/"))
+        try:
+            os.remove(path)
+        except OSError as e:
+            raise RuntimeError(f"Game extracted, but could not remove the archive: {e}")
+        return primary
+    finally:
+        if unpacked and os.path.isdir(unpacked):
+            shutil.rmtree(unpacked, ignore_errors=True)
+
+
 def download(result, outdir, on_progress=None):
     if on_progress:
         on_progress(0, 0, f"looking for: {result.title[:45]}…")
@@ -1111,6 +1419,8 @@ def download(result, outdir, on_progress=None):
         except OSError:
             pass
         raise RuntimeError("invalid file (expired link?)")
+    if os.path.splitext(path)[1].lower() in (".zip", ".7z", ".rar"):
+        return extract_archive(path, folder_key, on_progress)
     return path
 
 
