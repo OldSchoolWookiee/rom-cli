@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Installs the rom CLI: a venv with Textual + wrappers in ~/bin.
+# Builds a self-contained, repo-local CLI installation.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/bin"
-DEST="${PREFIX:-$HOME/bin}"
-VENV="${ROM_VENV:-$HOME/.venvs/rom}"
+BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
+DEST="$BUILD_DIR/bin"
+VENV="$BUILD_DIR/venv"
 PY="${PYTHON:-python3}"
 
 command -v "$PY" >/dev/null || { echo "python3 not found"; exit 1; }
@@ -23,7 +24,7 @@ echo "installing textual"
 write_wrapper() {
   local name="$1" target="$2"
   cat > "$DEST/$name" <<EOF
-#!/bin/zsh
+#!/bin/sh
 exec "$VENV/bin/python" "$target" "\$@"
 EOF
   chmod 755 "$DEST/$name"
@@ -36,9 +37,5 @@ if [ -f "$SRC/rom-remote" ]; then
   install -m 755 "$SRC/rom-remote" "$DEST/rom-remote"
 fi
 
-echo "installed: $DEST/rom (venv: $VENV)"
-case ":$PATH:" in
-  *":$DEST:"*) ;;
-  *) echo "warning: add $DEST to your PATH (e.g. set -Ux fish_user_paths $DEST)";;
-esac
-echo "test: rom -l    |    rom --index"
+echo "built: $DEST/rom (venv: $VENV)"
+echo "run: $DEST/rom -l    |    $DEST/rom --index"

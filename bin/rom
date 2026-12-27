@@ -58,6 +58,7 @@ CACHE_DIR = os.path.expanduser(os.environ.get("XDG_CACHE_HOME") or "~/.cache") +
 INDEX_FILE = os.path.join(CACHE_DIR, "dlarchive.json")
 INDEX_TTL = 12 * 3600
 INDEX_PAGE = 200
+ARCHIVE_BROWSE_VER = 3
 
 PLATFORMS = {
     "switch": ("dlarchive", "switch"),
@@ -266,7 +267,12 @@ def request(url, data=None, headers=None, timeout=40, retries=3, method=None):
         except urllib.error.HTTPError as e:
             last = e
             if e.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
-                time.sleep(1 + attempt)
+                delay = 1 + attempt
+                try:
+                    delay = max(delay, min(30, int(e.headers.get("Retry-After", "0"))))
+                except (TypeError, ValueError):
+                    pass
+                time.sleep(delay)
                 continue
             return e.code, e.headers, e.read()
         except Exception as e:
@@ -351,7 +357,14 @@ class DlArchive:
     def _fetch(self, on_progress=None):
         st, _, body = request(f"{self.api}?action=list&limit=1",
                               headers={"Accept": "application/json"}, timeout=60)
-        total = int(json.loads(body.decode("utf-8", "replace")).get("total") or 0)
+        try:
+            data = json.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            data = {}
+        if st != 200:
+            detail = data.get("error") or f"HTTP {st}"
+            raise RuntimeError(f"archive catalog unavailable: {detail}")
+        total = int(data.get("total") or 0)
         offsets = list(range(0, total, INDEX_PAGE))
         entries, done = [], [0]
         lock = threading.Lock()
@@ -359,6 +372,8 @@ class DlArchive:
         def work(off):
             st, _, body = request(f"{self.api}?action=list&offset={off}&limit={INDEX_PAGE}",
                                   headers={"Accept": "application/json"}, timeout=60, retries=4)
+            if st != 200:
+                raise RuntimeError(f"archive catalog page unavailable (HTTP {st})")
             items = json.loads(body.decode("utf-8", "replace")).get("items", [])
             with lock:
                 for it in items:
@@ -644,6 +659,72 @@ class ArchiveOrg:
                                   f"{self.base}/details/{doc['identifier']}", meta={"exts": exts}))
         return out
 
+    def browse(self, platform_key, limit=200):
+        """Fetch one platform page from Archive.org as a catalog fallback."""
+        if platform_key not in self.tags:
+            return []
+        cache_file = os.path.join(CACHE_DIR, f"archive-browse-{platform_key}.json")
+        try:
+            cached = json.load(open(cache_file))
+            cached_items = cached.get("items") or []
+            cached_limit = cached.get("requested_limit", len(cached_items))
+            if (cached.get("version") == ARCHIVE_BROWSE_VER
+                    and time.time() - cached.get("fetched_at", 0) < 6 * 3600
+                    and cached_limit >= limit):
+                return [Result(self.name, item["title"],
+                               PLATFORM_LABELS.get(platform_key, platform_key),
+                               f"{self.base}/details/{item['identifier']}",
+                               meta={"exts": self.tags[platform_key][1], "pk": platform_key})
+                        for item in cached_items]
+        except Exception:
+            pass
+        tag, exts = self.tags[platform_key]
+        q = f'title:({tag}) AND mediatype:software'
+        url = (f"{self.base}/advancedsearch.php?q={urllib.parse.quote(q)}"
+               f"&fl%5B%5D=identifier&fl%5B%5D=title&rows={limit}&page=1&output=json")
+        st, _, body = request(url, retries=2, timeout=40)
+        if st != 200:
+            raise RuntimeError(f"Archive.org catalog unavailable (HTTP {st})")
+        try:
+            docs = json.loads(body.decode("utf-8", "replace"))["response"]["docs"]
+        except Exception as e:
+            raise RuntimeError("Archive.org returned an invalid catalog response") from e
+        other_systems = [label.casefold() for key, (label, _exts) in self.tags.items()
+                         if key != platform_key and label.casefold() not in tag.casefold()
+                         and tag.casefold() not in label.casefold()]
+        out, seen = [], set()
+        for doc in docs:
+            ident = doc.get("identifier")
+            title = clean(doc.get("title") or "")
+            if not ident or not title or ident in seen:
+                continue
+            low = title.casefold()
+            if (norm(title) in (norm(tag), norm("Nintendo " + tag))
+                    or sum(1 for system in other_systems if system in low) > 0
+                    or re.match(r"^games?\s*[\(\[]", low)
+                    or re.search(r"\b(?:collection|roms?|rom\s?set|games? pack|full set|complete set|"
+                                 r"multi[- ]system|emulator|source code|translations?|homebrew|"
+                                 r"firmware|video)\b", low)
+                    or re.search(r"\([a-z ]+\)\s*[a-z]-[a-z]$", low)):
+                continue
+            seen.add(ident)
+            out.append(Result(self.name, title, PLATFORM_LABELS.get(platform_key, platform_key),
+                              f"{self.base}/details/{ident}",
+                              meta={"exts": exts, "pk": platform_key}))
+        if out:
+            try:
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                tmp = cache_file + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump({"version": ARCHIVE_BROWSE_VER,
+                               "fetched_at": time.time(), "requested_limit": limit,
+                               "items": [{"identifier": r.page.rsplit("/", 1)[-1],
+                                          "title": r.title} for r in out]}, f)
+                os.replace(tmp, cache_file)
+            except Exception:
+                pass
+        return out
+
     def resolve(self, result):
         ident = result.page.rsplit("/", 1)[-1]
         st, _, body = request(f"{self.base}/metadata/{ident}", retries=2,
@@ -911,17 +992,25 @@ def search(query, platform_key=None, on_progress=None, force=False):
 
     words = significant(norm(query).split())
     tries = [query]
-    if len(words) >= 2:
+    if words:
         tries.append(" ".join(words))
-        tries.append(" ".join(words[:2]))
-    tries += sorted(words, key=len, reverse=True)[:2]
+    # Search each adjacent phrase, including phrases that occur late in a
+    # title (many catalog hint endpoints only return prefix-like matches).
+    tries.extend(" ".join(words[i:i + 2]) for i in range(len(words) - 1))
+    tries.extend(sorted(words, key=len, reverse=True)[:3])
+    tries = list(dict.fromkeys(t for t in tries if t.strip()))
 
     first = True
     for attempt in tries:
         if platform_key:
             src_name, arg = PLATFORMS[platform_key]
             src = SOURCES[src_name]
-            if src_name in ("dlarchive", "nps"):
+            if src_name == "dlarchive":
+                # The dlarchive endpoint now denies public listings and its
+                # index is shared across systems. Query only this platform.
+                if platform_key in ArchiveOrg.tags:
+                    add(ArchiveOrg().search(attempt, platform_key=platform_key))
+            elif src_name == "nps":
                 add(src.search(attempt, arg, on_progress=on_progress, force=force))
             else:
                 add(src.search(attempt, arg))
@@ -945,8 +1034,6 @@ def search(query, platform_key=None, on_progress=None, force=False):
                     pass
         force = False
         first = False
-        if len(results) >= 12:
-            break
 
     if platform_key == "switchports":
         try:
@@ -958,7 +1045,8 @@ def search(query, platform_key=None, on_progress=None, force=False):
             pass
         results = [r for r in results if r.kind == "Port"]
         seen = {(r.source, r.title, r.size) for r in results}
-    if platform_key and len(results) < 6 and platform_key in ArchiveOrg.tags:
+    if (platform_key and len(results) < 6 and platform_key in ArchiveOrg.tags
+            and PLATFORMS[platform_key][0] != "dlarchive"):
         try:
             add(ArchiveOrg().search(query, platform_key=platform_key))
         except Exception:
@@ -1380,9 +1468,16 @@ def download(result, outdir, on_progress=None):
     if on_progress:
         on_progress(0, 0, f"looking for: {result.title[:45]}…")
     if result.meta.get("search_title"):
-        found = DLP.search(result.meta["search_title"], result.meta.get("pk"))
+        pk = result.meta.get("pk")
+        src_name, arg = PLATFORMS.get(pk, ("dlpsgame", pk))
+        if src_name == "dlarchive":
+            found = ArchiveOrg().search(result.meta["search_title"], platform_key=pk)
+        elif src_name == "nps":
+            found = NPS.search(result.meta["search_title"], arg)
+        else:
+            found = SOURCES[src_name].search(result.meta["search_title"], arg)
         if not found:
-            raise RuntimeError(f"could not find '{result.title}' on dlpsgame")
+            raise RuntimeError(f"could not resolve '{result.title}' on its platform source")
         result = found[0]
     src = SOURCES[result.source]
     if on_progress:
@@ -1469,6 +1564,8 @@ PORTS_VER = 2
 PORTS_CACHE = None
 POPULAR = None
 POPULAR_NORM = None
+POPULAR_TIMES = {}
+POPULAR_FILE_LOADED = False
 LABEL_KEY = {}
 for _k, _v in PLATFORM_LABELS.items():
     LABEL_KEY.setdefault(_v, _k)
@@ -1476,7 +1573,8 @@ for _k, _v in PLATFORM_LABELS.items():
 
 def _wiki_raw(title, depth=0):
     st, _, body = request(f"https://en.wikipedia.org/w/index.php?title={title}&action=raw",
-                          retries=2, timeout=40)
+                          headers={"User-Agent": "ROM-Shelf/1.0 (Anbernic catalog client)"},
+                          retries=1, timeout=30)
     if st != 200 or depth > 2:
         return ""
     text = body.decode("utf-8", "replace")
@@ -1560,44 +1658,62 @@ def _parse_wiki(text):
     return best
 
 
-def load_popular(force=False):
-    global POPULAR, POPULAR_NORM
-    if POPULAR is not None and not force:
-        return POPULAR
-    if not force and os.path.exists(POPULAR_FILE):
+def load_popular(force=False, platform_key=None):
+    """Load only the selected platform's popularity page when browsing."""
+    global POPULAR, POPULAR_NORM, POPULAR_TIMES, POPULAR_FILE_LOADED
+    if POPULAR is None:
+        POPULAR = {}
+    if not POPULAR_FILE_LOADED:
+        POPULAR_FILE_LOADED = True
         try:
             d = json.load(open(POPULAR_FILE))
-            if time.time() - d.get("fetched_at", 0) < POPULAR_TTL and d.get("data"):
-                POPULAR = d["data"]
-                POPULAR_NORM = None
-                return POPULAR
+            POPULAR.update(d.get("data") or {})
+            times = d.get("fetched_at_by_platform") or {}
+            if not times and d.get("fetched_at"):
+                times = {pk: d["fetched_at"] for pk in POPULAR}
+            POPULAR_TIMES.update(times)
         except Exception:
             pass
-    data = {}
-    for pk, page in WIKI_LISTS.items():
+
+    targets = [platform_key] if platform_key else list(WIKI_LISTS)
+    updated = False
+    now = time.time()
+    for pk in targets:
+        page = WIKI_LISTS.get(pk)
+        if not page:
+            continue
+        if (not force and POPULAR.get(pk)
+                and now - POPULAR_TIMES.get(pk, 0) < POPULAR_TTL):
+            continue
         try:
             titles = _parse_wiki(_wiki_raw(page))
         except Exception:
             titles = []
         seen, ranked = set(), []
-        for t in titles:
-            nt = norm(t)
+        for title in titles:
+            nt = norm(title)
             if nt and nt not in seen:
                 seen.add(nt)
-                ranked.append(t)
+                ranked.append(title)
+        # Don’t replace a usable stale cache with a transient blank/429 page.
         if ranked:
-            data[pk] = ranked
-    try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        tmp = POPULAR_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"fetched_at": time.time(), "data": data}, f)
-        os.replace(tmp, POPULAR_FILE)
-    except Exception:
-        pass
-    POPULAR = data
-    POPULAR_NORM = None
-    return data
+            POPULAR[pk] = ranked
+            POPULAR_TIMES[pk] = now
+            updated = True
+            POPULAR_NORM = None
+
+    if updated:
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            tmp = POPULAR_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"fetched_at": max(POPULAR_TIMES.values()),
+                           "fetched_at_by_platform": POPULAR_TIMES,
+                           "data": POPULAR}, f)
+            os.replace(tmp, POPULAR_FILE)
+        except Exception:
+            pass
+    return POPULAR
 
 
 def _pop_norm(pk):
@@ -1627,7 +1743,10 @@ def pop_rank(pk, title):
 
 
 def annotate_popular(results):
-    load_popular()
+    keys = {r.meta.get("pk") or LABEL_KEY.get(r.platform) for r in results}
+    for pk in keys:
+        if pk:
+            load_popular(platform_key=pk)
     for r in results:
         pk = r.meta.get("pk") or LABEL_KEY.get(r.platform)
         if not pk:
@@ -1643,7 +1762,10 @@ KIND_ORDER = {"Base": 0, "": 1, "Port": 1, "Update": 2, "DLC": 3}
 
 def browse_items(platform_key):
     if platform_key == "switchports":
-        items = DLA.all_items("switch", ports_only=True)
+        try:
+            items = DLA.all_items("switch", ports_only=True)
+        except Exception:
+            items = []
         try:
             items += SOURCES["archive.org"].port_results()
         except Exception:
@@ -1659,18 +1781,36 @@ def browse_items(platform_key):
     src_name, arg = PLATFORMS[platform_key]
     src = SOURCES[src_name]
     pk = platform_key
-    if hasattr(src, "all_items"):
-        items = src.all_items(arg)
+    if src_name == "dlarchive":
+        # Never pull the obsolete shared all-platform index just to browse one
+        # system. Archive.org has a platform-scoped catalog query.
+        items = ArchiveOrg().browse(pk) if pk in ArchiveOrg.tags else []
+        if not items:
+            raise RuntimeError(f"{PLATFORM_LABELS.get(pk, pk)}: no entries in the platform catalog")
+        return items
+    elif hasattr(src, "all_items"):
+        try:
+            items = src.all_items(arg)
+        except Exception:
+            items = []
+        if not items and pk in ArchiveOrg.tags:
+            items = ArchiveOrg().browse(pk)
+        if not items:
+            raise RuntimeError(f"{PLATFORM_LABELS.get(pk, pk)}: catalog sources returned no entries")
     else:
-        load_popular()
+        load_popular(platform_key=pk)
         titles = (POPULAR or {}).get(pk) or []
         if not titles:
-            raise RuntimeError(f"{PLATFORM_LABELS.get(pk, pk)}: no listing — use the search")
+            if pk in ArchiveOrg.tags:
+                items = ArchiveOrg().browse(pk)
+                if items:
+                    return items
+            raise RuntimeError(f"{PLATFORM_LABELS.get(pk, pk)}: listing sources returned no entries — use Find")
         items = [Result("dlpsgame", t, PLATFORM_LABELS.get(pk, pk), "",
                         meta={"ext": "pkg", "pk": pk, "pop": i, "search_title": t})
                  for i, t in enumerate(titles)]
         return items
-    load_popular()
+    load_popular(platform_key=pk)
     if (POPULAR or {}).get(pk):
         def key(r):
             kind = KIND_ORDER.get(r.kind, 1)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Controller driven SDL front end for the RG34XX Stock OS app launcher."""
+"""Controller driven SDL front end for Anbernic H700 Stock OS devices."""
 import ctypes
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -61,13 +61,20 @@ class Shelf:
         self.lock = threading.Lock()
         self.key_row = 0
         self.key_col = 0
-        self.keyboard = [list("QWERTYUIOP"), list("ASDFGHJKL"),
-                         list("ZXCVBNM") + ["DEL"], list("1234567890"),
-                         ["-", "'", "SPACE", "BACK", "SEARCH"]]
+        self.symbols = False
+        self.alpha_keyboard = [list("QWERTYUIOP"), list("ASDFGHJKL"),
+                               list("ZXCVBNM") + ["DEL"], list("1234567890"),
+                               ["-", "'", "SPACE", "SYM", "FIND"]]
+        self.symbol_keyboard = [list("1234567890"), list("@#$%&*()!?"),
+                                list(".,:;+-=_/") + ["DEL"],
+                                list("[]{}<>\\|") + ["\"", "'"],
+                                ["SPACE", "ABC", "FIND"]]
         self.running = True
         self.image = Image.new("RGBA", (W, H), BG + (255,))
         self.draw = ImageDraw.Draw(self.image)
         self.fonts = {s: ImageFont.truetype(FONT_PATH, s) for s in (15, 18, 20, 24, 30)}
+        if sdl2.SDL_Init(sdl2.SDL_INIT_VIDEO | sdl2.SDL_INIT_EVENTS) != 0:
+            raise RuntimeError("SDL init: " + sdl2.SDL_GetError().decode("utf-8", "replace"))
         self.window = sdl2.SDL_CreateWindow(b"ROM Shelf", 0, 0, 0, 0,
                     sdl2.SDL_WINDOW_FULLSCREEN_DESKTOP | sdl2.SDL_WINDOW_SHOWN)
         if not self.window:
@@ -78,8 +85,28 @@ class Shelf:
         if not self.renderer:
             raise RuntimeError("SDL renderer: " + sdl2.SDL_GetError().decode("utf-8", "replace"))
         sdl2.SDL_SetHint(sdl2.SDL_HINT_RENDER_SCALE_QUALITY, b"0")
-        self.input_file = open("/dev/input/event1", "rb", buffering=0)
+        self.input_file = open(self._input_path(), "rb", buffering=0)
         os.set_blocking(self.input_file.fileno(), False)
+
+    @staticmethod
+    def _input_path():
+        # H700 Stock OS builds can enumerate the gamepad differently. Prefer
+        # the kernel's joystick symlink and retain event1 for older images.
+        by_path = "/dev/input/by-path"
+        if os.path.isdir(by_path):
+            for name in sorted(os.listdir(by_path)):
+                if name.endswith("event-joystick"):
+                    path = os.path.realpath(os.path.join(by_path, name))
+                    if os.path.exists(path):
+                        return path
+        for path in ("/dev/input/event1", "/dev/input/event0"):
+            if os.path.exists(path):
+                return path
+        raise RuntimeError("No controller input device found in /dev/input")
+
+    @property
+    def keyboard(self):
+        return self.symbol_keyboard if self.symbols else self.alpha_keyboard
 
     @property
     def pk(self):
@@ -136,7 +163,8 @@ class Shelf:
         self.text((24, 68), "Search title", 20, MUTED)
         self.box((22, 96, W - 22, 137), PANEL)
         self.text((35, 105), self.query or "Enter a game name", 20, TEXT if self.query else MUTED)
-        widths = {"SPACE": 210, "BACK": 110, "SEARCH": 130, "DEL": 70}
+        widths = {"SPACE": 150, "FIND": 85, "SYM": 78, "ABC": 78,
+                  "DEL": 65, "BACK": 85}
         for row, keys in enumerate(self.keyboard):
             row_width = sum(widths.get(key, 58) for key in keys) + (len(keys) - 1) * 5
             x = (W - row_width) // 2
@@ -145,7 +173,7 @@ class Shelf:
                 ww = widths.get(key, 58)
                 active = row == self.key_row and col == self.key_col
                 self.box((x, y, x + ww, y + 43), BLUE if active else PANEL, radius=7)
-                shown = {"SPACE": "SPACE", "DEL": "DEL", "BACK": "BACK", "SEARCH": "FIND"}.get(key, key)
+                shown = {"SPACE": "SPACE", "DEL": "DEL"}.get(key, key)
                 self.text((x + ww // 2, y + 11), shown, 15, anchor="mt")
                 x += ww + 5
 
@@ -167,7 +195,8 @@ class Shelf:
             sub = " · ".join(x for x in (r.kind, r.size, r.source) if x)[:72]
             self.text((35, y + 28), sub, 15, MUTED)
         if not self.items and not self.busy:
-            self.text((32, 180), "No results. Press B to return.", 20, MUTED)
+                detail = self.message if self.message.startswith(("Error:", "No listing")) else "No results. Press B to return."
+                self.text((32, 180), detail[:70], 20, RED if detail.startswith("Error:") else MUTED)
         self.text((W - 24, H - 58), f"{self.cursor + 1}/{len(self.items)}", 15, MUTED, "ra")
 
     def load(self, search=False):
@@ -185,7 +214,9 @@ class Shelf:
                     found = rom.browse_items(self.pk)
                 with self.lock:
                     self.items = found[:200]
-                    self.message = f"{len(found)} games · A Download · B Back"
+                self.message = f"{len(found)} games · A Download · B Back"
+                if not found and not search:
+                    self.message = "No catalog entries found. Try Find instead."
                     self.dirty = True
             except Exception as e:
                 with self.lock:
@@ -261,9 +292,14 @@ class Shelf:
                 key = self.keyboard[self.key_row][self.key_col]
                 if key == "SPACE": self.query += " "
                 elif key == "DEL": self.query = self.query[:-1]
-                elif key == "SEARCH":
+                elif key == "FIND":
                     if self.query.strip(): self.load(True)
-                elif key == "BACK": self.page = "platforms"
+                elif key == "SYM":
+                    self.symbols = True
+                    self.key_row, self.key_col = 0, 0
+                elif key == "ABC":
+                    self.symbols = False
+                    self.key_row, self.key_col = 0, 0
                 else: self.query += key
         elif name == "X" and self.page == "keyboard":
             self.query += " "

@@ -23,8 +23,10 @@ ROM_ROOT=$(CDPATH= cd -- "$HERE/.." && pwd)
 APP="$HERE/rom-shelf"
 export ROM_DIR="$ROM_ROOT"
 export PYSDL2_DLL_PATH="/usr/lib"
+export PYTHONUNBUFFERED=1
 cd "$APP" || exit 1
-exec python3 "$APP/rom-native.py" > "$APP/log.txt" 2>&1
+printf '\n--- ROM Shelf launch %s ---\n' "$(date)" >> "$APP/log.txt"
+exec python3 -u "$APP/rom-native.py" >> "$APP/log.txt" 2>&1
 EOF
 chmod 755 "$APPS/ROM Shelf.sh"
 echo "Packaged ROM Shelf in $APPS"

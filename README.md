@@ -1,16 +1,19 @@
-# rom
+# ROM Shelf
 
 Python app to find and download games, with a terminal interface and an SDL
-controller GUI for the Anbernic RG34XX.
+controller GUI for Anbernic Stock OS on H700 handhelds.
 
 > English-language version of the original Portuguese project by
 > [sostenesapollo](https://github.com/sostenesapollo/rom-cli). Thanks to the
 > original author for the base work — this fork translates the interface and
 > docs to English and tracks the upstream fixes.
 
-## RG34XX app
+## Anbernic Stock OS app
 
-The native app targets Anbernic Stock OS on the RG34XX. It uses the console's
+The native app was tested on the RG34XX and targets the shared H700 Stock OS
+app environment used by RG35XX Plus, RG35XX H, RG35XX SP, RG35XX Pro, and
+RG35XX 2024. The original non-H700 RG35XX and alternative firmware are not
+covered by this compatibility target. It uses the console's
 Python, SDL2, and Pillow runtime, reads the built-in controls, and saves games
 into the mounted `Roms` tree. The package includes the SDL2 Python binding used
 by Stock OS apps.
@@ -28,14 +31,20 @@ into the card's `Roms` directory.
 
 Controls: use the D-pad to move, **A** to browse/select, **Y** to search, and
 **B** to go back. In the QWERTY search screen, **R** starts the search, **L** or
-the on-screen **DEL** removes the last character, and **BACK** returns to the
-platform list. In results, pressing down on the last item wraps to the first.
+the on-screen **DEL** removes the last character. Select **SYM** to switch to
+punctuation and **ABC** to return to letters. In results, pressing down on the
+last item wraps to the first.
 
 The app saves to existing Stock OS folders when present, matching names without
 case sensitivity. For example: GB → `GB`, GBA → `GBA`, NES → `FC`, SNES → `SFC`,
 PS1 → `PS`, Genesis → `MD`, and Master System → `SMS`.
 
-Startup output is saved to `Roms/APPS/rom-shelf/log.txt` for troubleshooting.
+Browsing fetches catalog data only for the selected platform. The previous
+shared DLArchive listing endpoint is no longer public, so GBA/SNES and any
+platform without a usable popularity listing fall back to a platform-scoped
+Archive.org catalog query. Results are cached per platform on the device.
+
+Startup output is appended to `Roms/APPS/rom-shelf/log.txt` for troubleshooting.
 Downloaded ZIP and 7z archives are unpacked and filtered to the selected
 system's supported game formats. Unrelated files are discarded and the
 downloaded archive is removed after successful extraction. PlayStation CUE/BIN
@@ -50,8 +59,8 @@ not part of the native Stock OS screen yet.
 
 ## Requirements
 
-- Python 3.8+ for the CLI; the RG34XX package uses the Python runtime provided
-  by Stock OS
+- Python 3.8+ for the CLI; the device app uses the Python runtime provided by
+  H700 Stock OS
 - macOS or Linux
 - `textual` (`install.sh` installs it into its own venv)
 
@@ -63,9 +72,10 @@ cd rom-cli
 ./install.sh
 ```
 
-This creates a venv in `~/.venvs/rom`, installs `textual`, and publishes `rom`
-(and `rom-remote`) into `~/bin`. Use `PREFIX=/usr/local ./install.sh` for a
-different destination.
+This creates `build/venv` and `build/bin/` inside this checkout. It installs
+`textual` there and writes the `rom` and `rom-gui` launchers beside the local
+build. Nothing is installed under your home directory. Run the CLI with
+`./build/bin/rom`; `package-device.sh` packages the Stock OS app from this repo.
 
 ## Usage
 
@@ -82,10 +92,10 @@ rom --index                  # builds/prints the catalog index
 rom --refresh                # rebuilds the index (ignores the cache)
 ```
 
-With no query, `rom` opens the **platform picker**; once you pick one, it lists
-that platform's whole catalog (pages of 300, `n`/`b` to move) — so you can
-browse without typing anything. Typing in the field and pressing `Enter` goes
-back to searching.
+With no query, `rom` opens the **platform picker**. Choose a platform to browse
+its available listing; some sources provide a full catalog, while others only
+provide the best-selling titles. Typing a game name and pressing `Enter` starts
+a search.
 
 In the UI: `↑↓` navigate, `space` mark, `d` download (the marked ones or the
 current one), `p` switch platform, `n`/`b` page, `ctrl+b` options palette,
@@ -112,26 +122,25 @@ tree). Files are saved under the platform's conventional folder name.
 
 ## How it works
 
-- **Switch**: the dlarchive index (`files_api.php`). The nsp-roms page embeds
-  links with a token that expires; here `rom` resolves through the index and
-  grabs a direct, token-free URL. It also works for NDS, GBA, SNES and PC.
-- **Switch ports**: the `switchports` platform merges two sources — the dlarchive
-  catalog and an Archive.org scan (`switch port` / `homebrew port` / `nsp`+`port`),
-  with a 7-day cache. Around 35 ports (GTA, Halo, Simpsons Hit & Run, SM64 NX,
-  Twilight Princess, Cave Story, Pizza Tower, Max Payne, Hello Neighbor, Diablo...).
+- **Device browsing**: each platform loads its own list. GBA/SNES and platforms
+  without a working popularity listing use a platform-scoped Archive.org query;
+  those results are cached separately for 6 hours. The old DLArchive listing
+  endpoint now rejects public index requests, so device browsing no longer uses
+  its shared all-platform index.
+- **Switch and Switch ports**: the CLI still has the DLArchive integration and
+  an Archive.org scan for ports (`switch port` / `homebrew port` / `nsp`+`port`).
+  DLArchive listing requests may be unavailable; Archive.org is the fallback.
 - **PS3 and PS Vita**: NoPayStation — downloads `.pkg` straight from Sony's CDN
   (`zeus.dl.playstation.net`), no token needed.
 - **PS2, PS1 and PSP**: RomsGames (search + a POST that returns the file).
 - **PS4 and PS5**: dlpsgame (search via WP REST). The direct download works when
   the post links a supported host (mediafire, Google Drive, 1fichier); when it
   doesn't, `rom` shows the page so you can grab the link yourself.
-- **Best sellers first**: while browsing a platform, the best-selling titles
-  (Wikipedia lists, 30-day cache) come first with ★; the rest follow alphabetically.
-  Platforms without a full listing (PS4/PS5) are browsed through that best-seller
-  list itself.
-- **Fallback**: Archive.org on platforms with a thin catalogue.
-- The catalog index is cached (`~/.cache/rom-cli/dlarchive.json`, 12h TTL) —
-  which makes searches instant. `--refresh` rebuilds it.
+- **Best sellers**: Wikipedia popularity lists are cached per platform for 30
+  days. They provide the browse list for platforms without a full listing and
+  sort results when a source has a full catalog.
+- The CLI caches source data under `~/.cache/rom-cli/`. `--refresh` rebuilds
+  supported caches; it cannot restore a source endpoint that is unavailable.
 - Ranking is by title match, with a penalty for hacks/translations/betas and a
   preference for `Base` over `Update`/`DLC`.
 - Files are validated before being written (zip, 7z, `PFS0` for `.nsp`, and
