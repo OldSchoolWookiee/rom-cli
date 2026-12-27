@@ -54,6 +54,8 @@ class Shelf:
         self.items = []
         self.cursor = 0
         self.scroll = 0
+        self.browsing = False
+        self.sort_desc = False
         self.query = ""
         self.message = "A Browse   Y Search   B Exit"
         self.busy = False
@@ -134,6 +136,9 @@ class Shelf:
             msg = "D-pad Move   A Select   L Delete   R Find   B Back"
         elif self.page == "platforms":
             msg = "D-pad Move   A Browse   Y Search   B Exit"
+        elif self.browsing and not self.busy:
+            order = "Z-A" if self.sort_desc else "A-Z"
+            msg = f"D-pad Move   A Download   L Sort {order}   R Page +6   B Back"
         else:
             msg = self.message[:95]
         self.text((27, H - 35), msg, 15, MUTED)
@@ -203,6 +208,7 @@ class Shelf:
         if self.busy:
             return
         self.busy, self.page = True, "results"
+        self.browsing, self.sort_desc = not search, False
         self.items, self.cursor, self.scroll = [], 0, 0
         self.message = "Searching the catalog…" if search else "Loading platform catalog…"
         def work():
@@ -212,6 +218,7 @@ class Shelf:
                     found = rom.rank(found, self.query)
                 else:
                     found = rom.browse_items(self.pk)
+                    found.sort(key=lambda item: rom.norm(item.title))
                 with self.lock:
                     self.items = found[:200]
                 self.message = f"{len(found)} games · A Download · B Back"
@@ -281,8 +288,20 @@ class Shelf:
             else: self.running = False
         elif name == "L1" and self.page == "keyboard":
             self.query = self.query[:-1]
+        elif name == "L1" and self.page == "results" and self.browsing and self.items:
+            selected = self.items[self.cursor]
+            self.sort_desc = not self.sort_desc
+            self.items.sort(key=lambda item: rom.norm(item.title), reverse=self.sort_desc)
+            self.cursor = self.items.index(selected)
+            if self.cursor < self.scroll:
+                self.scroll = self.cursor
+            elif self.cursor >= self.scroll + 6:
+                self.scroll = self.cursor - 5
         elif name == "R1" and self.page == "keyboard":
             if self.query.strip(): self.load(True)
+        elif name == "R1" and self.page == "results" and self.browsing and self.items:
+            self.scroll = min(max(0, len(self.items) - 6), self.scroll + 6)
+            self.cursor = self.scroll
         elif name == "Y" and self.page == "platforms":
             self.query, self.key_row, self.key_col, self.page = "", 0, 0, "keyboard"
         elif name == "A":

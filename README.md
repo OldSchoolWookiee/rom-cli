@@ -33,7 +33,9 @@ Controls: use the D-pad to move, **A** to browse/select, **Y** to search, and
 **B** to go back. In the QWERTY search screen, **R** starts the search, **L** or
 the on-screen **DEL** removes the last character. Select **SYM** to switch to
 punctuation and **ABC** to return to letters. In results, pressing down on the
-last item wraps to the first.
+last item wraps to the first. Browse lists start in alphabetical order; **L**
+toggles A–Z/Z–A and **R** moves down one screen (six entries). Search results
+keep their relevance ranking.
 
 The app saves to existing Stock OS folders when present, matching names without
 case sensitivity. For example: GB → `GB`, GBA → `GBA`, NES → `FC`, SNES → `SFC`,
@@ -126,13 +128,15 @@ tree). Files are saved under the platform's conventional folder name.
   without a working popularity listing use a platform-scoped Archive.org query;
   those results are cached separately for 6 hours. The old DLArchive listing
   endpoint now rejects public index requests, so device browsing no longer uses
-  its shared all-platform index.
+  its shared all-platform index. GBA/SNES searches also query RomsGames, so
+  short prefixes such as `POKE` can return matching titles there.
 - **Switch and Switch ports**: the CLI still has the DLArchive integration and
   an Archive.org scan for ports (`switch port` / `homebrew port` / `nsp`+`port`).
   DLArchive listing requests may be unavailable; Archive.org is the fallback.
 - **PS3 and PS Vita**: NoPayStation — downloads `.pkg` straight from Sony's CDN
   (`zeus.dl.playstation.net`), no token needed.
-- **PS2, PS1 and PSP**: RomsGames (search + a POST that returns the file).
+- **Classic systems**: RomsGames (search + a POST that returns the file) serves
+  NES, GB/GBC, GBA/SNES, N64, PS1/PS2/PSP, 3DS, GameCube, Wii and Sega systems.
 - **PS4 and PS5**: dlpsgame (search via WP REST). The direct download works when
   the post links a supported host (mediafire, Google Drive, 1fichier); when it
   doesn't, `rom` shows the page so you can grab the link yourself.
