@@ -124,15 +124,19 @@ tree). Files are saved under the platform's conventional folder name.
 
 ## How it works
 
-- **Device browsing**: each platform loads its own list. GBA/SNES and platforms
-  without a working popularity listing use a platform-scoped Archive.org query;
-  those results are cached separately for 6 hours. The old DLArchive listing
-  endpoint now rejects public index requests, so device browsing no longer uses
-  its shared all-platform index. ROM Shelf uses the existing platform-scoped
-  fallback for its ten systems, reading up to five pages (1,000 candidate
-  records) and removing duplicate titles. A failed refresh can reuse the last
-  successful cache, and the UI displays all returned entries. GBA/SNES searches also query RomsGames, so
-  short prefixes such as `POKE` can return matching titles there.
+- **Device browsing**: ROM Shelf attempts the original Archive.org and
+  RomsGames platform-scoped metadata listings across its ten systems.
+  Archive.org searches platform metadata rather than requiring it in the title.
+  RomsGames pagination follows public links when recognizable; its live markup
+  could not be verified in the development environment. The old DLArchive
+  shared index remains unused for these platforms. Each source caches its
+  progress independently, with up to 12 pages or a 12-second work budget
+  per opening (an in-flight request may take up to 8 additional seconds).
+  Reopen a platform to continue a partial catalog; there is no fixed total
+  record limit. Completed source caches refresh after six hours. Manual search
+  discoveries are cached separately and included in subsequent Browse results.
+  Duplicate titles are grouped, retaining alternate sources for link-resolution
+  failures. Catalog metadata does not guarantee a downloadable compatible file.
 - **Switch and Switch ports**: the CLI still has the DLArchive integration and
   an Archive.org scan for ports (`switch port` / `homebrew port` / `nsp`+`port`).
   DLArchive listing requests may be unavailable; Archive.org is the fallback.

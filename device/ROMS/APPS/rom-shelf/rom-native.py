@@ -55,6 +55,7 @@ class Shelf:
         self.cursor = 0
         self.scroll = 0
         self.browsing = False
+        self.catalog_note = ""
         self.sort_desc = False
         self.query = ""
         self.message = "A Browse   Y Search   B Exit"
@@ -185,6 +186,8 @@ class Shelf:
     def _results(self):
         label = rom.PLATFORM_LABELS.get(self.pk, self.pk.upper())
         heading = f"{label}  ·  {self.query}" if self.query else f"{label} catalog"
+        if self.browsing and self.catalog_note:
+            heading += " · " + self.catalog_note
         self.text((24, 68), heading[:65], 20, MUTED)
         if self.busy and not self.items:
             self.box((30, 170, W - 30, 265), PANEL)
@@ -209,12 +212,13 @@ class Shelf:
             return
         self.busy, self.page = True, "results"
         self.browsing, self.sort_desc = not search, False
+        self.catalog_note = ""
         self.items, self.cursor, self.scroll = [], 0, 0
         self.message = "Searching the catalog…" if search else "Loading platform catalog…"
         def work():
             try:
                 if search:
-                    found = rom.search(self.query, self.pk)
+                    found = rom.native_search(self.query, self.pk)
                     found = rom.rank(found, self.query)
                 else:
                     found = rom.native_browse_items(self.pk)
@@ -222,6 +226,16 @@ class Shelf:
                 with self.lock:
                     self.items = found
                 self.message = f"{len(found)} games · A Download · B Back"
+                if not search and getattr(found, "errors", ()):
+                    errors = found.errors
+                    failed = []
+                    if any(x.startswith("romsgames-") for x in errors):
+                        failed.append("RomsGames")
+                    if any(x.startswith("archive.org:") for x in errors):
+                        failed.append("Archive.org")
+                    self.catalog_note = " / ".join(failed) + " unavailable"
+                elif not search and getattr(found, "pending", False):
+                    self.catalog_note = "Reopen to load more"
                 if not found and not search:
                     self.message = "No catalog entries found. Try Find instead."
                     self.dirty = True

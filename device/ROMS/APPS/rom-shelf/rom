@@ -14,6 +14,8 @@ Usage:
 
 import argparse
 import html as htmllib
+import hashlib
+from html.parser import HTMLParser
 import json
 import os
 import posixpath
@@ -59,7 +61,10 @@ INDEX_FILE = os.path.join(CACHE_DIR, "dlarchive.json")
 INDEX_TTL = 12 * 3600
 INDEX_PAGE = 200
 ARCHIVE_BROWSE_VER = 4
-NATIVE_CATALOG_LIMIT = 1000
+NATIVE_CATALOG_VERSION = 1
+NATIVE_CATALOG_PAGES = 12
+NATIVE_CATALOG_SECONDS = 12
+NATIVE_CATALOG_TTL = 6 * 3600
 
 PLATFORMS = {
     "switch": ("dlarchive", "switch"),
@@ -1547,7 +1552,19 @@ def download(result, outdir, on_progress=None):
     src = SOURCES[result.source]
     if on_progress:
         on_progress(0, 0, f"getting link: {result.title[:45]}…")
-    url, name = src.resolve(result)
+    try:
+        url, name = src.resolve(result)
+    except Exception as original_error:
+        for record in result.meta.get("catalog_alternates", []):
+            candidate = native_result_from_record(record)
+            try:
+                url, name = SOURCES[candidate.source].resolve(candidate)
+            except Exception:
+                continue
+            result = candidate
+            break
+        else:
+            raise original_error
     ext = ext_for(result, name, url)
     folder_key = result.meta.get("pk") or next(
         (key for key, label in PLATFORM_LABELS.items() if label == result.platform),
@@ -1825,11 +1842,284 @@ def annotate_popular(results):
 KIND_ORDER = {"Base": 0, "": 1, "Port": 1, "Update": 2, "DLC": 3}
 
 
+class CatalogLinks(HTMLParser):
+    """Extract public item and pagination anchors, not download links."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links = []
+        self.anchor = None
+        self.image_alt = ""
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "a":
+            self.anchor = [attrs, []]
+            self.image_alt = ""
+        elif tag == "img" and self.anchor is not None and attrs.get("alt"):
+            self.image_alt = attrs["alt"]
+        elif tag == "link" and "next" in (attrs.get("rel") or "").lower().split():
+            self.links.append((attrs, "next"))
+
+    def handle_data(self, data):
+        if self.anchor is not None:
+            self.anchor[1].append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.anchor is not None:
+            attrs, parts = self.anchor
+            self.links.append((attrs, clean(" ".join(parts)) or clean(self.image_alt)))
+            self.anchor = None
+
+
+def native_source_specs(pk):
+    name, arg = PLATFORMS[pk]
+    prefixes = arg if name == "romsgames" else [
+        prefix for alt, args in PLATFORM_SEARCH_ALTERNATES.get(pk, [])
+        if alt == "romsgames" for prefix in args]
+    specs = [("archive.org", 1, None)]
+    specs.extend(("romsgames-" + prefix,
+                  RomsGames.base + "/roms/" + prefix + "/", prefix)
+                 for prefix in prefixes)
+    return specs
+
+
+def native_archive_page(pk, page, _prefix):
+    tag, exts = ArchiveOrg.tags[pk]
+    # Like Search, platform metadata need not appear in the item's title.
+    terms = [tag]
+    label = PLATFORM_LABELS[pk]
+    if len(label) >= 3 and label not in terms:
+        terms.append(label)
+    platform = " OR ".join('"' + term + '"' for term in terms)
+    q = f"mediatype:software AND ({platform})"
+    query = urllib.parse.urlencode([("q", q), ("fl[]", "identifier"),
+        ("fl[]", "title"), ("rows", 200), ("page", page),
+        ("sort[]", "identifier asc"), ("output", "json")])
+    st, _, body = request(ArchiveOrg.base + "/advancedsearch.php?" + query,
+                           retries=1, timeout=8)
+    if st != 200:
+        raise RuntimeError(f"Archive.org catalog HTTP {st}")
+    response = json.loads(body)["response"]
+    docs = response["docs"]
+    if not isinstance(docs, list):
+        raise ValueError("Invalid catalog response")
+    items = []
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        ident, title = doc.get("identifier"), doc.get("title")
+        if not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", ident):
+            continue
+        if not isinstance(title, str):
+            continue
+        title = clean(title)
+        if not title or norm(title) in {norm(term) for term in terms}:
+            continue
+        # Reject explicit multi-item and tooling descriptions, not innocent
+        # substrings (e.g. "nes" within a word) or distribution categories.
+        if re.search(r"\b(?:rom\s?set|complete (?:rom )?set|full (?:rom )?set|"
+                     r"multi[- ]system|source code|firmware|emulator)\b", title, re.I):
+            continue
+        items.append(Result("archive.org", title, label,
+                            ArchiveOrg.base + "/details/" + ident,
+                            meta={"pk": pk, "exts": exts}))
+    total = response.get("numFound")
+    more = bool(docs) and (page * 200 < int(total) if total is not None else len(docs) == 200)
+    return items, page + 1 if more else None, tuple(
+        str(doc.get("identifier")) for doc in docs if isinstance(doc, dict))
+
+
+def native_romsgames_page(pk, url, prefix):
+    st, _, body = request(url, retries=1, timeout=8)
+    if st != 200:
+        raise RuntimeError(f"RomsGames catalog HTTP {st}")
+    parser = CatalogLinks()
+    parser.feed(body.decode("utf-8", "replace"))
+    origin = urllib.parse.urlsplit(RomsGames.base)
+    section = "/roms/" + prefix
+    items, seen, next_links = [], set(), []
+    current = urllib.parse.urlsplit(url)
+    current_page = urllib.parse.parse_qs(current.query).get("page", ["1"])[0]
+    path_page = re.search(r"/page/(\d+)/?$", current.path)
+    if path_page:
+        current_page = path_page.group(1)
+    current_page = int(current_page) if current_page.isdigit() else 1
+    for attrs, title in parser.links:
+        href = attrs.get("href") or ""
+        link = urllib.parse.urlsplit(urllib.parse.urljoin(url, href))
+        if (link.scheme != "https" or link.username or link.password
+                or link.port not in (None, 443)
+                or re.sub(r"^www\.", "", link.hostname or "") !=
+                    re.sub(r"^www\.", "", origin.hostname or "")):
+            continue
+        target = urllib.parse.urlunsplit(link._replace(netloc=origin.netloc, fragment=""))
+        match = PLATFORM_RE.match(link.path)
+        if match and match.group(1) == prefix:
+            name = clean(attrs.get("title") or title)
+            if name and target not in seen:
+                seen.add(target)
+                items.append(Result("romsgames", name, PLATFORM_LABELS[pk], target,
+                                    meta={"pk": pk, "ext": "zip"}))
+            continue
+        if link.path.rstrip("/") != section and not re.fullmatch(
+                re.escape(section) + r"/page/\d+/?", link.path):
+            continue
+        if target == url:
+            continue
+        caption = clean(attrs.get("aria-label") or attrs.get("title") or title).casefold()
+        if "next" in (attrs.get("rel") or "").lower().split() or caption in (
+                "next", "next page", "›", "»", ">"):
+            next_links.append((0, target))
+        elif caption.isdigit() and int(caption) == current_page + 1:
+            next_links.append((1, target))
+    if not items:
+        raise RuntimeError("RomsGames listing returned no recognizable entries")
+    next_url = min(next_links)[1] if next_links else None
+    return items, next_url, tuple(sorted(seen))
+
+
+def native_result_record(r):
+    return {"source": r.source, "title": r.title, "platform": r.platform,
+            "page": r.page, "size": r.size, "meta": r.meta}
+
+
+def native_result_from_record(record):
+    return Result(record["source"], record["title"], record["platform"],
+                  record["page"], record.get("size", ""), record.get("meta", {}))
+
+
+def native_read_cache(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if data.get("version") == NATIVE_CATALOG_VERSION else {}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def native_write_cache(path, data):
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=CACHE_DIR, delete=False) as f:
+            tmp = f.name
+            json.dump(dict(data, version=NATIVE_CATALOG_VERSION), f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def native_source_catalog(pk, spec):
+    source, initial, prefix = spec
+    path = os.path.join(CACHE_DIR, f"native-{pk}-{source}.json")
+    state = native_read_cache(path)
+    if state.get("done") and time.time() - state.get("updated", 0) < NATIVE_CATALOG_TTL:
+        return state.get("items", []), False, ""
+    if not state or state.get("done"):
+        state = {"items": [], "previous": state.get("items", []),
+                 "cursor": initial, "visited": [], "done": False}
+    records = {entry["page"]: entry for entry in state.get("items", [])}
+    cursor = state.get("cursor", initial)
+    visited = set(state.get("visited", []))
+    deadline = time.monotonic() + NATIVE_CATALOG_SECONDS
+    fetch = native_archive_page if source == "archive.org" else native_romsgames_page
+    error = ""
+    for _ in range(NATIVE_CATALOG_PAGES):
+        if cursor is None or time.monotonic() >= deadline:
+            break
+        try:
+            if str(cursor) in visited:
+                raise RuntimeError("Repeated catalog page")
+            batch, next_cursor, signature = fetch(pk, cursor, prefix)
+            fingerprint = hashlib.sha256(repr(signature).encode()).hexdigest()
+            if signature and fingerprint == state.get("fingerprint"):
+                raise RuntimeError("Repeated catalog response")
+            for r in batch:
+                if r.page not in records:
+                    records[r.page] = native_result_record(r)
+            visited.add(str(cursor))
+            cursor = next_cursor
+            state.update(items=list(records.values()), cursor=cursor,
+                         visited=sorted(visited), fingerprint=fingerprint,
+                         done=cursor is None, updated=time.time())
+            if state["done"]:
+                state.pop("previous", None)
+            native_write_cache(path, state)
+        except Exception as exc:
+            error = str(exc)
+            break
+    combined = {entry["page"]: entry for entry in state.get("previous", [])}
+    combined.update(records)
+    return list(combined.values()), not state.get("done", False), error
+
+
+def native_merge_catalog(records):
+    """One visible row per normalized title, preserving other candidates."""
+    groups = {}
+    seen = set()
+    for entry in records:
+        r = native_result_from_record(entry)
+        key = (r.source, r.page)
+        title = norm(r.title)
+        if not title or key in seen:
+            continue
+        seen.add(key)
+        groups.setdefault(title, []).append(r)
+    results = []
+    for group in groups.values():
+        # Prefer the source with a platform-specific game page.
+        group.sort(key=lambda r: r.source != "romsgames")
+        primary = group[0]
+        if len(group) > 1:
+            primary.meta = dict(primary.meta, catalog_alternates=[
+                native_result_record(r) for r in group[1:]])
+        results.append(primary)
+    return results
+
+
+class NativeCatalogResults(list):
+    def __init__(self, items, pending=False, errors=()):
+        super().__init__(items)
+        self.pending = pending
+        self.errors = errors
+
+
+def native_search_path(pk):
+    return os.path.join(CACHE_DIR, f"native-{pk}-search.json")
+
+
+def native_search(query, pk):
+    found = search(query, pk)
+    path = native_search_path(pk)
+    state = native_read_cache(path)
+    records = {entry["page"]: entry for entry in state.get("items", [])}
+    for r in found:
+        if r.page and r.source in ("archive.org", "romsgames"):
+            r.meta.setdefault("pk", pk)
+            records[r.page] = native_result_record(r)
+    if records:
+        native_write_cache(path, {"items": list(records.values())})
+    return found
+
+
 def native_browse_items(platform_key):
-    """Use the existing platform-scoped listing fallback on the handheld."""
+    """Merge independent, resumable metadata listings on the handheld."""
     if platform_key not in ArchiveOrg.tags:
         return browse_items(platform_key)
-    return ArchiveOrg().browse(platform_key, limit=NATIVE_CATALOG_LIMIT)
+    specs = native_source_specs(platform_key)
+    records = native_read_cache(native_search_path(platform_key)).get("items", [])
+    pending, errors = False, []
+    with ThreadPoolExecutor(max_workers=min(3, len(specs))) as pool:
+        futures = [pool.submit(native_source_catalog, platform_key, spec) for spec in specs]
+        for spec, future in zip(specs, futures):
+            batch, incomplete, error = future.result()
+            records.extend(batch)
+            pending = pending or incomplete
+            if error:
+                errors.append(f"{spec[0]}: {error}")
+    items = native_merge_catalog(records)
+    if not items and errors:
+        raise RuntimeError("; ".join(errors))
+    return NativeCatalogResults(items, pending, errors)
 
 
 def browse_items(platform_key):
