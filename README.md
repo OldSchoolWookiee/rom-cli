@@ -34,17 +34,45 @@ Controls: use the D-pad to move, **A** to browse/select, **Y** to search, and
 the on-screen **DEL** removes the last character. Select **SYM** to switch to
 punctuation and **ABC** to return to letters. In results, pressing down on the
 last item wraps to the first. Browse lists start in alphabetical order; **L**
-toggles A–Z/Z–A and **R** moves down one screen (six entries). Search results
-keep their relevance ranking.
+toggles A–Z/Z–A and **R** moves down one screen (six entries). Search filters the same reviewed catalog by title and author.
 
 The app saves to existing Stock OS folders when present, matching names without
 case sensitivity. For example: GB → `GB`, GBA → `GBA`, NES → `FC`, SNES → `SFC`,
 PS1 → `PS`, Genesis → `MD`, and Master System → `SMS`.
 
-Browsing fetches catalog data only for the selected platform. The previous
-shared DLArchive listing endpoint is no longer public, so GBA/SNES and any
-platform without a usable popularity listing fall back to a platform-scoped
-Archive.org catalog query. Results are cached per platform on the device.
+### Verified native catalog
+
+Browse and Find on Stock OS use the reviewed `bin/native-games.json` catalog,
+not the CLI's broader search providers. All ten existing platform slots are
+unchanged. The bundled starter catalog contains 43 entries from creator or
+official game-jam release pages across nine platforms; Arcade remains available
+but empty until a compatible, authorized direct download is reviewed. No game
+binary is bundled. Catalog size is not a promise of availability or playability.
+
+Each entry records a platform, developer, filename, direct HTTPS download URL,
+permission rationale, evidence URL, exact file size and SHA-256 or Git blob
+SHA-1. Add entries only after checking that the author or authorized publisher
+offers the binary for free download; do not treat an unverified third-party
+upload or the word “homebrew” as evidence. Git blob hashes are format
+identifiers for integrity, not proof of authorship. Prefer SHA-256 when published.
+
+Only the selected platform is checked in parallel (four workers maximum). A
+bounded binary GET verifies the response, known size, and applicable format
+signature. Successful availability checks are cached for six hours and failed
+checks for 15 minutes under `$XDG_CACHE_HOME/rom-cli` (default
+`~/.cache/rom-cli`). Changed entries invalidate their checks; expired positive
+results are never used as an offline fallback. Availability is checked again
+when downloading, and the complete file's expected size and digest are checked
+before extraction. Entries with unavailable links are hidden. The list is
+deduplicated by normalized title/author and file digest; a working alternate
+can replace a failed one. No 200-entry screen limit remains.
+
+The CLI and browser UI are not changed by this native catalog policy. An
+empty platform or search can be an expected outcome; no unreviewed sources
+are silently enabled. To run the offline tests:
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 Startup output is appended to `Roms/APPS/rom-shelf/log.txt` for troubleshooting.
 Downloaded ZIP and 7z archives are unpacked and filtered to the selected

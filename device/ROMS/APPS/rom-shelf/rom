@@ -1530,6 +1530,12 @@ def download(result, outdir, on_progress=None):
                                  f"{bps / 1048576:.1f} MB/s")
 
     stream(url, result.page if result.source not in ("dlarchive", "nps") else None, cb, path)
+    if result.source == "legal-catalog":
+        try:
+            src.verify(result, path)
+        except Exception:
+            os.remove(path)
+            raise
     path = fix_magic_ext(path)
     if not validate(path):
         try:

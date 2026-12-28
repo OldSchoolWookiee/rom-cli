@@ -25,10 +25,15 @@ spec = importlib.util.spec_from_loader("rom_backend", loader)
 rom = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rom)
 
+import native_catalog
+
+catalog = native_catalog.Catalog(rom)
+rom.SOURCES[native_catalog.SOURCE] = catalog
+
 import sdl2
 from PIL import Image, ImageDraw, ImageFont
 
-PLATFORMS = ("gb", "gba", "gbc", "nes", "snes", "n64", "ps1", "genesis", "mastersystem", "arcade")
+PLATFORMS = native_catalog.PLATFORMS
 ROM_FOLDERS = rom.ROM_FOLDERS
 W, H = 720, 480
 BG = (16, 23, 34)
@@ -213,17 +218,12 @@ class Shelf:
         self.message = "Searching the catalog…" if search else "Loading platform catalog…"
         def work():
             try:
-                if search:
-                    found = rom.search(self.query, self.pk)
-                    found = rom.rank(found, self.query)
-                else:
-                    found = rom.browse_items(self.pk)
-                    found.sort(key=lambda item: rom.norm(item.title))
+                found = catalog.entries(self.pk, self.query if search else "")
                 with self.lock:
-                    self.items = found[:200]
+                    self.items = found
                 self.message = f"{len(found)} games · A Download · B Back"
                 if not found and not search:
-                    self.message = "No catalog entries found. Try Find instead."
+                    self.message = "No verified catalog entries found."
                     self.dirty = True
             except Exception as e:
                 with self.lock:
