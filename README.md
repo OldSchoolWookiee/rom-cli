@@ -34,52 +34,19 @@ Controls: use the D-pad to move, **A** to browse/select, **Y** to search, and
 the on-screen **DEL** removes the last character. Select **SYM** to switch to
 punctuation and **ABC** to return to letters. In results, pressing down on the
 last item wraps to the first. Browse lists start in alphabetical order; **L**
-toggles A–Z/Z–A and **R** moves down one screen (six entries). Search filters the same reviewed catalog by title and author.
+toggles A–Z/Z–A and **R** moves down one screen (six entries). Search results
+keep their relevance ranking.
 
 The app saves to existing Stock OS folders when present, matching names without
 case sensitivity. For example: GB → `GB`, GBA → `GBA`, NES → `FC`, SNES → `SFC`,
 PS1 → `PS`, Genesis → `MD`, and Master System → `SMS`.
 
-### Verified native catalog
+Browsing fetches catalog data only for the selected platform. The previous
+shared DLArchive listing endpoint is no longer public, so GBA/SNES and any
+platform without a usable popularity listing fall back to a platform-scoped
+Archive.org catalog query. Results are cached per platform on the device.
 
-Browse and Find on Stock OS use the reviewed `bin/native-games.json` catalog,
-not the CLI's broader search providers. All ten existing platform slots are
-unchanged. The bundled starter catalog contains 43 entries from creator or
-official game-jam release pages across nine platforms; Arcade remains available
-but empty until a compatible, authorized direct download is reviewed. No game
-binary is bundled. Catalog size is not a promise of availability or playability.
-
-Each entry records a platform, developer, filename, direct HTTPS download URL,
-optional reviewed alternate URLs, permission rationale, evidence URL, exact file size and SHA-256 or Git blob
-SHA-1. Add entries only after checking that the author or authorized publisher
-offers the binary for free download; do not treat an unverified third-party
-upload or the word “homebrew” as evidence. Git blob hashes are format
-identifiers for integrity, not proof of authorship. Prefer SHA-256 when published.
-
-Only the selected platform is checked in parallel (four workers maximum). A
-bounded binary GET checks the response, declared size when available, and
-applicable format signature. Binary responses with generic MIME types,
-shorter valid ranges or chunked transfers are supported. If a reviewed URL is
-unavailable, the next reviewed URL is checked. GBA Jam entries use raw files
-pinned to the official repository revision and keep the original release page
-file URLs as alternatives; both must match the same expected digest.
-Successful availability checks are cached for six hours and failed checks for
-two minutes under `$XDG_CACHE_HOME/rom-cli` (default `~/.cache/rom-cli`).
-Changed entries and the new cache format invalidate previous checks; expired
-positive results are never used as an offline fallback. Availability is checked
-again when downloading, and the complete file's expected size and digest are
-checked before extraction. Entries with unavailable links are hidden. The list is
-deduplicated by normalized title/author and file digest; a working alternate
-can replace a failed one. No 200-entry screen limit remains.
-
-The CLI and browser UI are not changed by this native catalog policy. An
-empty platform or search can be an expected outcome; no unreviewed sources
-are silently enabled. To run the offline tests:
-```bash
-python3 -m unittest discover -s tests -v
-```
-
-Startup output, per-source probe rejection reasons and platform availability counts are appended to `Roms/APPS/rom-shelf/log.txt` for troubleshooting.
+Startup output is appended to `Roms/APPS/rom-shelf/log.txt` for troubleshooting.
 Downloaded ZIP and 7z archives are unpacked and filtered to the selected
 system's supported game formats. Unrelated files are discarded and the
 downloaded archive is removed after successful extraction. PlayStation CUE/BIN
@@ -161,7 +128,10 @@ tree). Files are saved under the platform's conventional folder name.
   without a working popularity listing use a platform-scoped Archive.org query;
   those results are cached separately for 6 hours. The old DLArchive listing
   endpoint now rejects public index requests, so device browsing no longer uses
-  its shared all-platform index. GBA/SNES searches also query RomsGames, so
+  its shared all-platform index. ROM Shelf uses the existing platform-scoped
+  fallback for its ten systems, reading up to five pages (1,000 candidate
+  records) and removing duplicate titles. A failed refresh can reuse the last
+  successful cache, and the UI displays all returned entries. GBA/SNES searches also query RomsGames, so
   short prefixes such as `POKE` can return matching titles there.
 - **Switch and Switch ports**: the CLI still has the DLArchive integration and
   an Archive.org scan for ports (`switch port` / `homebrew port` / `nsp`+`port`).

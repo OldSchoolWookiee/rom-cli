@@ -58,7 +58,8 @@ CACHE_DIR = os.path.expanduser(os.environ.get("XDG_CACHE_HOME") or "~/.cache") +
 INDEX_FILE = os.path.join(CACHE_DIR, "dlarchive.json")
 INDEX_TTL = 12 * 3600
 INDEX_PAGE = 200
-ARCHIVE_BROWSE_VER = 3
+ARCHIVE_BROWSE_VER = 4
+NATIVE_CATALOG_LIMIT = 1000
 
 PLATFORMS = {
     "switch": ("dlarchive", "switch"),
@@ -672,39 +673,70 @@ class ArchiveOrg:
         return out
 
     def browse(self, platform_key, limit=200):
-        """Fetch one platform page from Archive.org as a catalog fallback."""
-        if platform_key not in self.tags:
+        """Read a bounded number of catalog candidates, with per-platform cache."""
+        if platform_key not in self.tags or limit <= 0:
             return []
         cache_file = os.path.join(CACHE_DIR, f"archive-browse-{platform_key}.json")
-        try:
-            cached = json.load(open(cache_file))
-            cached_items = cached.get("items") or []
-            cached_limit = cached.get("requested_limit", len(cached_items))
-            if (cached.get("version") == ARCHIVE_BROWSE_VER
-                    and time.time() - cached.get("fetched_at", 0) < 6 * 3600
-                    and cached_limit >= limit):
-                return [Result(self.name, item["title"],
-                               PLATFORM_LABELS.get(platform_key, platform_key),
-                               f"{self.base}/details/{item['identifier']}",
-                               meta={"exts": self.tags[platform_key][1], "pk": platform_key})
-                        for item in cached_items]
-        except Exception:
-            pass
         tag, exts = self.tags[platform_key]
-        q = f'title:({tag}) AND mediatype:software'
-        url = (f"{self.base}/advancedsearch.php?q={urllib.parse.quote(q)}"
-               f"&fl%5B%5D=identifier&fl%5B%5D=title&rows={limit}&page=1&output=json")
-        st, _, body = request(url, retries=2, timeout=40)
-        if st != 200:
-            raise RuntimeError(f"Archive.org catalog unavailable (HTTP {st})")
+
+        def result(item):
+            return Result(self.name, item["title"],
+                          PLATFORM_LABELS.get(platform_key, platform_key),
+                          f"{self.base}/details/{item['identifier']}",
+                          meta={"exts": exts, "pk": platform_key})
+
+        stale = []
         try:
-            docs = json.loads(body.decode("utf-8", "replace"))["response"]["docs"]
-        except Exception as e:
-            raise RuntimeError("Archive.org returned an invalid catalog response") from e
+            with open(cache_file) as f:
+                cached = json.load(f)
+            if (cached.get("version") == ARCHIVE_BROWSE_VER
+                    and cached.get("requested_limit", 0) >= limit):
+                stale = [result(item) for item in cached.get("items", [])]
+                if stale and time.time() - cached.get("fetched_at", 0) < 6 * 3600:
+                    return stale
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+
+        q = f'title:({tag}) AND mediatype:software'
+        rows = min(200, limit)
+        docs, seen_pages = [], set()
+        complete = True
+        for page in range(1, (limit + rows - 1) // rows + 1):
+            url = (f"{self.base}/advancedsearch.php?q={urllib.parse.quote(q)}"
+                   f"&fl%5B%5D=identifier&fl%5B%5D=title&rows={rows}&page={page}&output=json"
+                   "&sort%5B%5D=identifier%20asc")
+            try:
+                st, _, body = request(url, retries=1, timeout=15)
+                if st != 200:
+                    raise RuntimeError(f"Archive.org catalog unavailable (HTTP {st})")
+                response = json.loads(body.decode("utf-8", "replace"))["response"]
+                batch = response["docs"]
+                if not isinstance(batch, list) or not all(isinstance(d, dict) for d in batch):
+                    raise ValueError("invalid catalog page")
+                total = response.get("numFound")
+                if total is not None:
+                    total = int(total)
+            except Exception as exc:
+                if not docs:
+                    if stale:
+                        return stale
+                    raise RuntimeError(f"Catalog request failed: {exc}") from exc
+                complete = False
+                break
+            signature = tuple(str(d.get("identifier")) for d in batch)
+            if signature and signature in seen_pages:
+                complete = False
+                break
+            seen_pages.add(signature)
+            docs.extend(batch[:limit - len(docs)])
+            if not batch or (total is not None and page * rows >= total) or (
+                    total is None and len(batch) < rows):
+                break
+
         other_systems = [label.casefold() for key, (label, _exts) in self.tags.items()
                          if key != platform_key and label.casefold() not in tag.casefold()
                          and tag.casefold() not in label.casefold()]
-        out, seen = [], set()
+        out, seen, titles = [], set(), set()
         for doc in docs:
             ident = doc.get("identifier")
             title = clean(doc.get("title") or "")
@@ -720,10 +752,17 @@ class ArchiveOrg:
                     or re.search(r"\([a-z ]+\)\s*[a-z]-[a-z]$", low)):
                 continue
             seen.add(ident)
+            title_key = norm(title)
+            if not title_key or title_key in titles:
+                continue
+            titles.add(title_key)
             out.append(Result(self.name, title, PLATFORM_LABELS.get(platform_key, platform_key),
                               f"{self.base}/details/{ident}",
                               meta={"exts": exts, "pk": platform_key}))
-        if out:
+        # Incomplete refreshes must not overwrite previously good catalogs.
+        if not complete and stale and len(stale) >= len(out):
+            return stale
+        if complete and out:
             try:
                 os.makedirs(CACHE_DIR, exist_ok=True)
                 tmp = cache_file + ".tmp"
@@ -733,9 +772,9 @@ class ArchiveOrg:
                                "items": [{"identifier": r.page.rsplit("/", 1)[-1],
                                           "title": r.title} for r in out]}, f)
                 os.replace(tmp, cache_file)
-            except Exception:
+            except OSError:
                 pass
-        return out
+        return out or stale
 
     def resolve(self, result):
         ident = result.page.rsplit("/", 1)[-1]
@@ -1027,7 +1066,10 @@ def search(query, platform_key=None, on_progress=None, force=False):
                 # The dlarchive endpoint now denies public listings and its
                 # index is shared across systems. Query only this platform.
                 if platform_key in ArchiveOrg.tags:
-                    add(ArchiveOrg().search(attempt, platform_key=platform_key))
+                    try:
+                        add(ArchiveOrg().search(attempt, platform_key=platform_key))
+                    except Exception:
+                        pass
                 for alt_name, alt_arg in PLATFORM_SEARCH_ALTERNATES.get(platform_key, []):
                     try:
                         add(SOURCES[alt_name].search(attempt, alt_arg))
@@ -1530,12 +1572,6 @@ def download(result, outdir, on_progress=None):
                                  f"{bps / 1048576:.1f} MB/s")
 
     stream(url, result.page if result.source not in ("dlarchive", "nps") else None, cb, path)
-    if result.source == "legal-catalog":
-        try:
-            src.verify(result, path)
-        except Exception:
-            os.remove(path)
-            raise
     path = fix_magic_ext(path)
     if not validate(path):
         try:
@@ -1787,6 +1823,13 @@ def annotate_popular(results):
 
 
 KIND_ORDER = {"Base": 0, "": 1, "Port": 1, "Update": 2, "DLC": 3}
+
+
+def native_browse_items(platform_key):
+    """Use the existing platform-scoped listing fallback on the handheld."""
+    if platform_key not in ArchiveOrg.tags:
+        return browse_items(platform_key)
+    return ArchiveOrg().browse(platform_key, limit=NATIVE_CATALOG_LIMIT)
 
 
 def browse_items(platform_key):
