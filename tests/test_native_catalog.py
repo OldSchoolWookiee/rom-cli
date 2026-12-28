@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 import zipfile
 
@@ -131,7 +132,7 @@ class CatalogTests(unittest.TestCase):
     def test_probe_rejects_error_html_and_size_mismatch(self):
         e = record()
         for data, headers, expected in [
-            (b"A"*2048, {"Content-Length": "2048"}, True),
+            (b"\x00A"*1024, {"Content-Length": "2048"}, True),
             (b"A"*2048, {"Content-Length": "2047"}, False),
             (b"<html>"+b"A"*2042, {"Content-Length": "2048"}, False),
             (b"A"*2048, {"Content-Length": "2048", "Content-Type": "text/html"}, False),
@@ -140,11 +141,82 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(headers=headers, expected=expected):
                 self.assertEqual(nc.probe(e, lambda *_a, **_kw: Response(data, headers=headers)), expected)
         self.assertTrue(nc.probe(e, lambda *_a, **_kw:
-                                Response(b"A"*512, status=206, headers={"Content-Range": "bytes 0-511/2048"})))
+                                Response(b"\x00A"*256, status=206, headers={"Content-Range": "bytes 0-511/2048"})))
         self.assertFalse(nc.probe(e, lambda *_a, **_kw:
                                  Response(b"A"*512, status=206, headers={"Content-Range": "bytes 1-512/2048"})))
         self.assertFalse(nc.probe(e, lambda *_a, **_kw:
                                  Response(b"A"*2048, headers={"Content-Length":"2048"}, url="http://example.test")))
+
+    def test_binary_plain_text_and_chunked_response(self):
+        blob = b"\x00A" * 1024
+        e = record(blob=blob)
+        for headers in (
+            {"Content-Type": "text/plain; charset=utf-8", "Content-Length": "2048"},
+            {"Content-Type": "application/octet-stream", "Transfer-Encoding": "chunked"},
+            {"Content-Type": "text/plain", "Transfer-Encoding": "chunked"},
+        ):
+            with self.subTest(headers=headers):
+                self.assertTrue(nc.probe(e, lambda *_a, **_kw: Response(blob, headers=headers)))
+        self.assertFalse(nc.probe(e, lambda *_a, **_kw:
+                                 Response(b"Access denied " * 200, headers={"Content-Type": "text/plain"})))
+
+    def test_shorter_range_and_unknown_total(self):
+        e = record()
+        blob = b"\x00A" * 128
+        headers = {"Content-Range": "bytes 0-255/*", "Content-Length": "256"}
+        self.assertTrue(nc.probe(e, lambda *_a, **_kw: Response(blob, status=206, headers=headers)))
+        mismatch = {"Content-Range": "bytes 0-255/4096"}
+        self.assertFalse(nc.probe(e, lambda *_a, **_kw: Response(blob, status=206, headers=mismatch)))
+
+    def test_unsupported_range_retries_bounded_get(self):
+        e = record()
+        calls = []
+        def opener(request, timeout):
+            calls.append(request.get_header("Range"))
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(request.full_url, 416, "Range unsupported", {}, None)
+            return Response(b"\x00A" * 1024, headers={"Content-Length":"2048"})
+        self.assertTrue(nc.probe(e, opener))
+        self.assertEqual(calls, ["bytes=0-511", None])
+
+    def test_fallback_cache_and_download_rechecks_other_url(self):
+        e = dict(record(), alternate_urls=["https://mirror.example.test/game.gba"])
+        self.bad_urls.add(e["url"])
+        self.write([e])
+        result = self.catalog.entries("gba")[0]
+        self.assertEqual(result.meta["catalog_url"], e["alternate_urls"][0])
+        self.assertEqual(self.calls, [e["url"], e["alternate_urls"][0]])
+        self.catalog.entries("gba")
+        self.assertEqual(len(self.calls), 2)
+        self.bad_urls.clear()
+        self.bad_urls.add(e["alternate_urls"][0])
+        self.assertEqual(self.catalog.resolve(result), (e["url"], e["filename"]))
+        self.assertEqual(self.calls[-2:], [e["alternate_urls"][0], e["url"]])
+
+    def test_old_cache_is_invalidated(self):
+        e = record()
+        self.write([e])
+        cache = self.root / "cache/native-catalog-gba.json"
+        cache.parent.mkdir()
+        cache.write_text(json.dumps({"version": 1, "checks": {
+            nc.file_key(e): {"ok": False, "at": self.now}
+        }}))
+        self.assertEqual(len(self.catalog.entries("gba")), 1)
+        self.assertEqual(self.calls, [e["url"]])
+        self.assertEqual(json.loads(cache.read_text())["version"], nc.CACHE_VERSION)
+
+    def test_invalid_alternate_url_rejected(self):
+        self.assertFalse(nc.valid_entry(dict(record(), alternate_urls=["http://example.test/rom"])))
+        self.assertFalse(nc.valid_entry(dict(record(), alternate_urls="https://example.test/rom")))
+
+    def test_gba_manifest_has_pinned_official_alternatives(self):
+        entries = json.loads((ROOT / "bin/native-games.json").read_text())["games"]
+        gba = [e for e in entries if e["platform"] == "gba"]
+        self.assertEqual(len(gba), 28)
+        for e in gba:
+            self.assertRegex(e["url"], r"^https://raw\.githubusercontent\.com/gbajam21/gbajam21\.github\.io/[0-9a-f]{40}/entries/")
+            self.assertEqual(len(e["alternate_urls"]), 1)
+            self.assertTrue(e["alternate_urls"][0].startswith("https://gbajam21.github.io/entries/"))
 
     def test_resolve_rechecks_live_link_and_exact_filename(self):
         e = record()

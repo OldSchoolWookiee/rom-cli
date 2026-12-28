@@ -50,20 +50,25 @@ but empty until a compatible, authorized direct download is reviewed. No game
 binary is bundled. Catalog size is not a promise of availability or playability.
 
 Each entry records a platform, developer, filename, direct HTTPS download URL,
-permission rationale, evidence URL, exact file size and SHA-256 or Git blob
+optional reviewed alternate URLs, permission rationale, evidence URL, exact file size and SHA-256 or Git blob
 SHA-1. Add entries only after checking that the author or authorized publisher
 offers the binary for free download; do not treat an unverified third-party
 upload or the word “homebrew” as evidence. Git blob hashes are format
 identifiers for integrity, not proof of authorship. Prefer SHA-256 when published.
 
 Only the selected platform is checked in parallel (four workers maximum). A
-bounded binary GET verifies the response, known size, and applicable format
-signature. Successful availability checks are cached for six hours and failed
-checks for 15 minutes under `$XDG_CACHE_HOME/rom-cli` (default
-`~/.cache/rom-cli`). Changed entries invalidate their checks; expired positive
-results are never used as an offline fallback. Availability is checked again
-when downloading, and the complete file's expected size and digest are checked
-before extraction. Entries with unavailable links are hidden. The list is
+bounded binary GET checks the response, declared size when available, and
+applicable format signature. Binary responses with generic MIME types,
+shorter valid ranges or chunked transfers are supported. If a reviewed URL is
+unavailable, the next reviewed URL is checked. GBA Jam entries use raw files
+pinned to the official repository revision and keep the original release page
+file URLs as alternatives; both must match the same expected digest.
+Successful availability checks are cached for six hours and failed checks for
+two minutes under `$XDG_CACHE_HOME/rom-cli` (default `~/.cache/rom-cli`).
+Changed entries and the new cache format invalidate previous checks; expired
+positive results are never used as an offline fallback. Availability is checked
+again when downloading, and the complete file's expected size and digest are
+checked before extraction. Entries with unavailable links are hidden. The list is
 deduplicated by normalized title/author and file digest; a working alternate
 can replace a failed one. No 200-entry screen limit remains.
 
@@ -74,7 +79,7 @@ are silently enabled. To run the offline tests:
 python3 -m unittest discover -s tests -v
 ```
 
-Startup output is appended to `Roms/APPS/rom-shelf/log.txt` for troubleshooting.
+Startup output, per-source probe rejection reasons and platform availability counts are appended to `Roms/APPS/rom-shelf/log.txt` for troubleshooting.
 Downloaded ZIP and 7z archives are unpacked and filtered to the selected
 system's supported game formats. Unrelated files are discarded and the
 downloaded archive is removed after successful extraction. PlayStation CUE/BIN

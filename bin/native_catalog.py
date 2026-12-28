@@ -1,9 +1,11 @@
 """Reviewed native game catalog; no generic ROM search or third-party scraping."""
 import hashlib
+import http.client
 import json
 import os
 import re
 import tempfile
+import sys
 import time
 import unicodedata
 import urllib.error
@@ -13,8 +15,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 SOURCE = "legal-catalog"
 POSITIVE_TTL = 6 * 3600
-NEGATIVE_TTL = 15 * 60
+NEGATIVE_TTL = 2 * 60
 VERSION = 1
+CACHE_VERSION = 2
+PROBE_BYTES = 512
 PLATFORMS = ("gb", "gba", "gbc", "nes", "snes", "n64", "ps1",
              "genesis", "mastersystem", "arcade")
 FORMATS = {
@@ -45,6 +49,9 @@ def valid_entry(e):
     for field in ("title", "author", "platform", "filename", "url", "permission", "evidence", "digest"):
         if not isinstance(e.get(field), str) or not e[field].strip():
             return False
+    alternatives = e.get("alternate_urls", [])
+    if not isinstance(alternatives, list) or not all(https_url(url) for url in alternatives):
+        return False
     ext = e["filename"].rsplit(".", 1)[-1].lower()
     return (e["platform"] in FORMATS and ext in FORMATS[e["platform"]]
             and e["filename"] not in (".", "..") and "/" not in e["filename"]
@@ -58,50 +65,127 @@ def file_key(e):
     return hashlib.sha256(json.dumps(e, sort_keys=True).encode()).hexdigest()
 
 
-def probe(e, opener=urllib.request.urlopen):
-    """Check actual binary response with a bounded range request (not a HEAD alone)."""
-    request = urllib.request.Request(e["url"], headers={
-        "User-Agent": "ROM-Shelf/1.0", "Range": "bytes=0-511",
-        "Accept-Encoding": "identity", "Accept": "application/octet-stream,*/*",
-    })
+def _diagnostic(message):
+    print("[native-catalog] " + message, file=sys.stderr, flush=True)
+
+
+def _urls(e, preferred=None):
+    urls = list(dict.fromkeys([e["url"]] + e.get("alternate_urls", [])))
+    if preferred in urls:
+        urls.remove(preferred)
+        urls.insert(0, preferred)
+    return urls
+
+
+def _binary_prefix(head):
+    # Raw-file hosts sometimes label binary downloads text/plain. Require
+    # actual binary bytes if the MIME type or total length is inconclusive.
     try:
-        with opener(request, timeout=10) as response:
-            if not https_url(response.geturl()):
-                return False
-            content_type = response.headers.get("Content-Type", "").lower()
-            if "text/" in content_type or "json" in content_type or "html" in content_type:
-                return False
-            if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                return False
-            if response.status == 206:
-                match = re.fullmatch(r"bytes 0-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
-                if not match or int(match[2]) != e["size"] or int(match[1]) != 511:
-                    return False
-            elif response.status == 200:
-                if int(response.headers.get("Content-Length", "0")) != e["size"]:
-                    return False
-            else:
-                return False
-            head = response.read(512)
-            if len(head) != 512 or head.lstrip().lower().startswith((b"<html", b"<!doctype", b"<?xml")):
-                return False
-            ext = e["filename"].rsplit(".", 1)[-1].lower()
-            if ext == "zip":
-                return head.startswith(b"PK\x03\x04")
-            if ext == "nes":
-                return head.startswith(b"NES\x1a") or head.startswith(b"UNIF")
-            if ext in ("z64", "n64", "v64"):
-                return head[:4] in (b"\x80\x37\x12\x40", b"\x40\x12\x37\x80", b"\x37\x80\x40\x12")
-            return True
-    except (OSError, ValueError, urllib.error.URLError):
+        head.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return any(b < 32 and b not in (9, 10, 13) for b in head)
+
+
+def probe(e, opener=urllib.request.urlopen):
+    """Inspect a bounded response, tolerating legitimate CDN header variations."""
+    def fail(reason):
+        host = urllib.parse.urlsplit(e["url"]).hostname
+        _diagnostic(f'{e["platform"]}: {e["title"]} via {host}: {reason}')
         return False
+
+    # A server that explicitly doesn't support Range may serve a normal GET.
+    # Only read the initial bytes even if it sends the entire file.
+    for ranged in (True, False):
+        headers = {
+            "User-Agent": "ROM-Shelf/1.1 (Anbernic catalog client)",
+            "Accept-Encoding": "identity", "Accept": "application/octet-stream,*/*",
+        }
+        if ranged:
+            headers["Range"] = f"bytes=0-{PROBE_BYTES - 1}"
+        request = urllib.request.Request(e["url"], headers=headers)
+        try:
+            with opener(request, timeout=10) as response:
+                if not https_url(response.geturl()):
+                    return fail("non-HTTPS redirect")
+                status = response.status
+                if status in (400, 405, 416) and ranged:
+                    continue
+                mime = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if "json" in mime or "html" in mime or "xml" in mime:
+                    return fail(f"unexpected Content-Type {mime}")
+                encoding = response.headers.get("Content-Encoding", "").strip().lower()
+                if encoding not in ("", "identity"):
+                    return fail(f"unexpected Content-Encoding {encoding}")
+
+                wanted = PROBE_BYTES
+                length_header = response.headers.get("Content-Length")
+                if status == 206:
+                    match = re.fullmatch(r"bytes\s+0-(\d+)/(\d+|\*)",
+                                         response.headers.get("Content-Range", "").strip(), re.I)
+                    if not match:
+                        # Some CDNs don't provide a usable range header.
+                        if ranged:
+                            continue
+                        return fail("missing or invalid Content-Range")
+                    end, total = int(match[1]), match[2]
+                    if end >= e["size"] or end + 1 < 192:
+                        return fail("invalid range length")
+                    if total != "*":
+                        if int(total) != e["size"]:
+                            return fail(f"range size {total} != {e['size']}")
+                    wanted = min(end + 1, PROBE_BYTES)
+                    if length_header is not None and int(length_header) != end + 1:
+                        return fail("inconsistent range Content-Length")
+                elif status == 200:
+                    if length_header is not None:
+                        if int(length_header) != e["size"]:
+                            return fail(f"file size {length_header} != {e['size']}")
+                else:
+                    return fail(f"HTTP {status}")
+
+                head = response.read(wanted)
+                if len(head) != wanted:
+                    return fail(f"short response ({len(head)}/{wanted} bytes)")
+                stripped = head[3:].lstrip().lower() if head.startswith(b"\xef\xbb\xbf") else head.lstrip().lower()
+                if stripped.startswith((b"<", b"{", b"[")) and not _binary_prefix(head):
+                    return fail("text/HTML/JSON response instead of a ROM")
+                if stripped.startswith((b"<html", b"<!doctype", b"<?xml")):
+                    return fail("HTML/XML response instead of a ROM")
+
+                ext = e["filename"].rsplit(".", 1)[-1].lower()
+                signature_ok = False
+                if ext == "zip":
+                    signature_ok = head.startswith(b"PK\x03\x04")
+                elif ext == "nes":
+                    signature_ok = head.startswith((b"NES\x1a", b"UNIF"))
+                elif ext in ("z64", "n64", "v64"):
+                    signature_ok = head[:4] in (b"\x80\x37\x12\x40", b"\x40\x12\x37\x80", b"\x37\x80\x40\x12")
+                if ext in ("zip", "nes", "z64", "n64", "v64") and not signature_ok:
+                    return fail("unexpected file signature")
+                if ext == "gba" and len(head) >= 192:
+                    # GBA fixed header byte and complement checksum; useful
+                    # evidence for text/plain or chunked binary responses.
+                    signature_ok = head[0xb2] == 0x96 and (
+                        (-sum(head[0xa0:0xbd]) - 0x19) & 0xff) == head[0xbd]
+                if not (signature_ok or _binary_prefix(head)):
+                    return fail("response lacks evidence of binary data")
+                return True
+        except urllib.error.HTTPError as error:
+            error.close()
+            if ranged and error.code in (400, 405, 416):
+                continue
+            return fail(f"HTTP {error.code}")
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            return fail(f"{type(error).__name__}: {error}")
+    return fail("could not obtain a binary response")
 
 
 def _read_cache(path):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        if data.get("version") == VERSION and isinstance(data.get("checks"), dict):
+        if data.get("version") == CACHE_VERSION and isinstance(data.get("checks"), dict):
             return data["checks"]
     except (OSError, ValueError, AttributeError):
         pass
@@ -115,7 +199,7 @@ def _write_cache(path, checks):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
                                          dir=os.path.dirname(path), delete=False) as f:
             tmp = f.name
-            json.dump({"version": VERSION, "checks": checks}, f)
+            json.dump({"version": CACHE_VERSION, "checks": checks}, f)
         os.replace(tmp, path)
     except OSError:
         pass  # Read-only card/cache must not prevent use of the catalog.
@@ -134,6 +218,12 @@ class Catalog:
         self.cache_dir = cache_dir or backend.CACHE_DIR
         self.check = check
         self.clock = clock
+
+    def _available_url(self, e, preferred=None):
+        for url in _urls(e, preferred):
+            if self.check(dict(e, url=url)):
+                return url
+        return None
 
     def entries(self, platform, query=""):
         if platform not in PLATFORMS:
@@ -155,9 +245,11 @@ class Catalog:
             old = checks.get(key)
             if isinstance(old, dict) and type(old.get("ok")) is bool:
                 age = now - old.get("at", -1) if isinstance(old.get("at"), (int, float)) else -1
-                if 0 <= age < (POSITIVE_TTL if old["ok"] else NEGATIVE_TTL):
+                valid_cached_url = not old["ok"] or old.get("url") in _urls(e)
+                if valid_cached_url and 0 <= age < (POSITIVE_TTL if old["ok"] else NEGATIVE_TTL):
                     return key, old
-            return key, {"ok": bool(self.check(e)), "at": self.clock()}
+            url = self._available_url(e)
+            return key, {"ok": bool(url), "url": url, "at": self.clock()}
         with ThreadPoolExecutor(max_workers=4) as pool:
             outcomes = list(pool.map(checked, candidates))
         checks.update(outcomes)
@@ -175,15 +267,19 @@ class Catalog:
                 SOURCE, e["title"], self.backend.PLATFORM_LABELS[platform], e["evidence"],
                 self.backend.human(e["size"]), meta={
                     "pk": platform, "ext": e["filename"].rsplit(".", 1)[-1].lower(),
-                    "kind": "Homebrew", "catalog_entry": e,
+                    "kind": "Homebrew", "catalog_entry": e, "catalog_url": state["url"],
                 }))
+        _diagnostic(f"{platform}: {len(found)}/{len(candidates)} available (including cached checks)")
         return sorted(found, key=lambda x: normalize(x.title))
 
     def resolve(self, result):
         e = result.meta.get("catalog_entry")
-        if not valid_entry(e) or not self.check(e):
+        if not valid_entry(e):
+            raise RuntimeError("Invalid reviewed catalog entry")
+        url = self._available_url(e, result.meta.get("catalog_url"))
+        if not url:
             raise RuntimeError("The reviewed download is currently unavailable")
-        return e["url"], e["filename"]
+        return url, e["filename"]
 
     def verify(self, result, path):
         """Check exact reviewed bytes before the existing extraction pipeline."""
